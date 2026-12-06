@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.SettingsInputAntenna
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -209,6 +210,13 @@ fun providerMatches(channel: EnrichedChannel, providerId: String, config: IptvCo
         config.stalkerPortals.filter { it.enabled && it.id.isNotBlank() }.map { it.id }).toHashSet()
     val chPlId = channelPlaylistId(channel, knownIds)
     return chPlId == providerId || chPlId == targetId
+}
+
+/** The playlist (or portal) a channel came from, or null when it cannot be told. */
+fun playlistIdOf(channel: EnrichedChannel, config: IptvConfig): String? {
+    val knownIds = (config.playlists.filter { it.enabled && it.id.isNotBlank() }.map { it.id } +
+        config.stalkerPortals.filter { it.enabled && it.id.isNotBlank() }.map { it.id }).toHashSet()
+    return channelPlaylistId(channel, knownIds)
 }
 
 fun providerMatcher(providerId: String, config: IptvConfig): (EnrichedChannel) -> Boolean {
@@ -549,6 +557,29 @@ fun PlaybackDiagnosticBanner(
 }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
+/**
+ * The guide warning, or else which of the user's sources did not answer in the last load, so a
+ * dead playlist or portal is named instead of its channels just missing. It shows again whenever
+ * the set of unreachable sources changes, and goes once they all answer.
+ */
+@Composable
+internal fun LiveSourceWarningBanner(
+    epgWarning: String?,
+    unreachableSources: kotlinx.coroutines.flow.StateFlow<List<String>>,
+    modifier: Modifier = Modifier,
+) {
+    val unreachable by unreachableSources.collectAsState()
+    val sourcesWarning = when (unreachable.size) {
+        0 -> null
+        1 -> androidx.compose.ui.res.stringResource(com.arflix.tv.R.string.iptv_source_unreachable_one, unreachable.first())
+        else -> androidx.compose.ui.res.stringResource(
+            com.arflix.tv.R.string.iptv_source_unreachable_many,
+            unreachable.joinToString(", "),
+        )
+    }
+    EpgWarningBanner(warning = epgWarning ?: sourcesWarning, modifier = modifier)
+}
+
 @Composable
 fun EpgWarningBanner(
     warning: String?,
@@ -660,7 +691,7 @@ fun VariantPickerOverlay(
                     .heightIn(max = 360.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                itemsIndexed(variants, key = { index, item -> "${item.id}#$index" }) { index, variant ->
+                itemsIndexed(variants, key = { index, item -> "${item.id}#$index" }, contentType = { _, _ -> "LiveTvEnhancements.variants" }) { index, variant ->
                     VariantRow(
                         channel = variant,
                         modifier = if (index == 0) Modifier.focusRequester(firstFocus) else Modifier,
@@ -749,4 +780,23 @@ private fun VariantRow(
                 .padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
+}
+
+/**
+ * Ids of channels that an earlier source already carries (see IptvChannelMerge), for
+ * lists held in memory. Channels in hidden or locked groups take no part, so a copy
+ * stays visible when the row it would merge into is hidden.
+ */
+fun mergedSourceCopyIds(channels: List<EnrichedChannel>, excludedGroups: Set<String>): Set<String> {
+    val candidates = if (excludedGroups.isEmpty()) channels else channels.filterNot { isRestrictedPlaylistGroup(it, excludedGroups) }
+    val primaries = com.arflix.tv.data.repository.IptvChannelMerge.primaryIndices(
+        candidates,
+        sourceOf = { channelPlaylistId(it.id) },
+        keyOf = { com.arflix.tv.data.repository.IptvChannelMerge.key(it.source.epgId, it.source.tvgName) },
+    )
+    var copies: HashSet<String>? = null
+    primaries.forEachIndexed { index, primary ->
+        if (primary >= 0) (copies ?: HashSet<String>().also { copies = it }).add(candidates[index].id)
+    }
+    return copies ?: emptySet()
 }

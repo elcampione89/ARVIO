@@ -102,7 +102,7 @@ class TraktRepository @Inject constructor(
     private fun refreshTokenKey() = profileManager.profileStringKey("trakt_refresh_token")
     private fun expiresAtKey() = profileManager.profileLongKey("trakt_expires_at")
     private fun tokenUpdatedAtKey() = profileManager.profileLongKey("trakt_token_updated_at_v3")
-    private fun includeSpecialsKey() = profileManager.profileBooleanKey("trakt_include_specials")
+    private fun includeSpecialsKey() = profileManager.profileBooleanKey("include_specials")
     private fun dismissedContinueWatchingKey() = profileManager.profileStringKey("trakt_dismissed_continue_watching_v1")
     // v5 invalidates snapshots written by the old 50-show/18-month resolver.
     // Keeping that snapshot would make the corrected resolver appear broken
@@ -191,6 +191,9 @@ class TraktRepository @Inject constructor(
         .distinctUntilChanged()
 
     val connection = traktSession.connection
+
+    /** Set while the connected profile has had no usable token; see [TraktSession.syncPause]. */
+    val syncPause = traktSession.syncPause
 
     /**
      * Get token expiration timestamp (seconds since epoch) for current profile
@@ -329,6 +332,7 @@ class TraktRepository @Inject constructor(
                 changed = true
                 val accessToken = token.accessToken?.trim().orEmpty()
                 prefs.remove(profileManager.profileBooleanKeyFor(profileId, "trakt_reconnect_required"))
+                traktSession.clearHealth(prefs, profileId)
                 if (accessToken.isEmpty()) {
                     prefs.remove(accessKey)
                     prefs.remove(refreshKey)
@@ -336,7 +340,7 @@ class TraktRepository @Inject constructor(
                 } else {
                     prefs[accessKey] = accessToken
                     token.refreshToken?.let { prefs[refreshKey] = it } ?: prefs.remove(refreshKey)
-                    token.expiresAt?.let { prefs[expiresKey] = it } ?: prefs.remove(expiresKey)
+                    token.expiresAt?.let { prefs[expiresKey] = traktExpirySeconds(it) } ?: prefs.remove(expiresKey)
                 }
                 token.updatedAt?.takeIf { it > 0L }?.let { prefs[updatedAtKey] = it }
             }
@@ -637,6 +641,7 @@ class TraktRepository @Inject constructor(
         updateWatchedCache(tmdbId, null, null, true)
         persistLocalWatchedSnapshotForCurrentProfile()
         removeFromContinueWatchingCache(tmdbId, null, null, MediaType.MOVIE)
+        markContinueWatchingEntryWatched(MediaType.MOVIE, tmdbId, null, null)
 
         // Then sync to backend in background
         try {
@@ -668,6 +673,7 @@ class TraktRepository @Inject constructor(
         // OPTIMISTIC UPDATE: Update cache immediately so the UI responds instantly
         updateWatchedCache(tmdbId, null, null, false)
         persistLocalWatchedSnapshotForCurrentProfile()
+        clearContinueWatchingEntryWatched(MediaType.MOVIE, tmdbId, null, null)
 
         // Then sync to backend in background
         try {
@@ -701,6 +707,7 @@ class TraktRepository @Inject constructor(
         updateShowWatchedCache(showTmdbId, season, episode, true)
         persistLocalWatchedSnapshotForCurrentProfile()
         removeFromContinueWatchingCache(showTmdbId, season, episode)
+        markContinueWatchingEntryWatched(MediaType.TV, showTmdbId, season, episode)
 
         // Then sync to backend in background (don't block UI on network)
         try {
@@ -758,6 +765,7 @@ class TraktRepository @Inject constructor(
         updateWatchedCache(showTmdbId, season, episode, false)
         updateShowWatchedCache(showTmdbId, season, episode, false)
         persistLocalWatchedSnapshotForCurrentProfile()
+        clearContinueWatchingEntryWatched(MediaType.TV, showTmdbId, season, episode)
 
         // Then sync to backend in background (skip if batch Trakt removal already handled it)
         if (syncTrakt) {
@@ -1556,17 +1564,20 @@ class TraktRepository @Inject constructor(
         isMdbListActive() || isSimklActive() || (weTrakrProvider.isConnected() &&
             com.arflix.tv.data.repository.sync.SyncProvider.WETRAKR in syncProviderStore.readProviders(com.arflix.tv.data.repository.sync.TrackingFeature.CONTINUE_WATCHING))
 
+    // Runs on Default: callers are view models on Main, and the history/progress joins,
+    // watched-episode keys and cache JSON here took ~15% of the main thread on a TV while
+    // the user scrolled Home and Settings.
     suspend fun getContinueWatching(
         forceRefresh: Boolean = false,
         requireFreshTrakt: Boolean = false
-    ): List<ContinueWatchingItem> = coroutineScope {
+    ): List<ContinueWatchingItem> = withContext(Dispatchers.Default) {
         ensureProfileCacheScope()
         val requestProfileId = currentProfileId()
 
         // MDBList profiles source Continue Watching from MDBList paused sessions
         // (cross-device), reusing the same dismissal/hydration/cache pipeline.
         if (isMdbListActive()) {
-            return@coroutineScope getMdbListContinueWatching(requestProfileId, forceRefresh)
+            return@withContext getMdbListContinueWatching(requestProfileId, forceRefresh)
         }
 
         val auth = getAuthHeader()
@@ -1586,12 +1597,12 @@ class TraktRepository @Inject constructor(
                 cachedContinueWatching = cached
                 cachedContinueWatchingProfileId = requestProfileId
                 check(cached.isNotEmpty()) { "Trakt Continue Watching is temporarily unavailable" }
-                return@coroutineScope cached
+                return@withContext cached
             }
             val localItems = loadLocalContinueWatching()
             cachedContinueWatching = localItems
             cachedContinueWatchingProfileId = requestProfileId
-            return@coroutineScope localItems
+            return@withContext localItems
         }
 
         // Return cached data if still fresh (unless forced)
@@ -1602,7 +1613,7 @@ class TraktRepository @Inject constructor(
             cachedContinueWatching.isNotEmpty() &&
             now - lastContinueWatchingFetch < CONTINUE_WATCHING_CACHE_MS
         ) {
-            return@coroutineScope cachedContinueWatching
+            return@withContext cachedContinueWatching
         }
 
         // Trakt is refusing us: serve what we have and do not spend a request
@@ -1620,14 +1631,14 @@ class TraktRepository @Inject constructor(
             cachedContinueWatching = held
             cachedContinueWatchingProfileId = requestProfileId
             check(held.isNotEmpty()) { "Trakt Continue Watching is cooling down" }
-            return@coroutineScope filterDismissedContinueWatchingItems(held)
+            return@withContext filterDismissedContinueWatchingItems(held)
         }
 
         // Prevent duplicate fetches
         if (continueWatchingFetching && continueWatchingFetchingProfileId == requestProfileId) {
             while (continueWatchingFetching && continueWatchingFetchingProfileId == requestProfileId) { delay(50) }
             if (!requireFreshTrakt && cachedContinueWatchingProfileId == requestProfileId && cachedContinueWatching.isNotEmpty()) {
-                return@coroutineScope cachedContinueWatching
+                return@withContext cachedContinueWatching
             }
         }
         continueWatchingFetching = true
@@ -2028,7 +2039,7 @@ class TraktRepository @Inject constructor(
             // saved rows only for the failed reads, never a completed/hidden show or
             // an old pause that a successful playback read has already removed.
             if (!snapshotComplete) {
-                if (currentProfileId() != requestProfileId) return@coroutineScope emptyList()
+                if (currentProfileId() != requestProfileId) return@withContext emptyList()
                 lastContinueWatchingFetch = 0L
                 val saved = if (cachedContinueWatchingProfileId == requestProfileId && cachedContinueWatching.isNotEmpty()) {
                     cachedContinueWatching
@@ -2094,20 +2105,20 @@ class TraktRepository @Inject constructor(
                 severity = if (topCandidates.isEmpty() && (playbackFetched || watchedProgressFetched)) "warning" else "info"
             )
             if (topCandidates.isEmpty()) {
-                if (currentProfileId() != requestProfileId) return@coroutineScope emptyList()
+                if (currentProfileId() != requestProfileId) return@withContext emptyList()
                 // No successful answer and no saved row is an outage, not proof
                 // that Home should clear its independently restored cloud row.
                 check(playbackFetched && watchedProgressFetched) {
                     "Trakt Continue Watching is temporarily unavailable"
                 }
                 if (continueWatchingUpdates.revision != localUpdateRevision) {
-                    return@coroutineScope cachedContinueWatching
+                    return@withContext cachedContinueWatching
                 }
                 cachedContinueWatching = emptyList()
                 cachedContinueWatchingProfileId = requestProfileId
                 if (snapshotComplete) lastContinueWatchingFetch = System.currentTimeMillis()
                 persistContinueWatchingCache(emptyList())
-                return@coroutineScope emptyList()
+                return@withContext emptyList()
             }
 
             // 3. Hydrate with TMDB Details (Parallel)
@@ -2127,20 +2138,20 @@ class TraktRepository @Inject constructor(
                 // Filter out items with null season/episode (already validated at candidate creation)
                 val fallbackItems = topCandidates.map { it.item }
                     .filter { it.mediaType != MediaType.TV || (it.season != null && it.episode != null) }
-                if (currentProfileId() != requestProfileId) return@coroutineScope emptyList()
+                if (currentProfileId() != requestProfileId) return@withContext emptyList()
                 if (continueWatchingUpdates.revision != localUpdateRevision) {
-                    return@coroutineScope cachedContinueWatching
+                    return@withContext cachedContinueWatching
                 }
                 cachedContinueWatching = fallbackItems
                 cachedContinueWatchingProfileId = requestProfileId
                 if (snapshotComplete) lastContinueWatchingFetch = System.currentTimeMillis()
                 persistContinueWatchingCache(fallbackItems)
-                return@coroutineScope fallbackItems
+                return@withContext fallbackItems
             }
 
-        if (currentProfileId() != requestProfileId) return@coroutineScope emptyList()
+        if (currentProfileId() != requestProfileId) return@withContext emptyList()
         if (continueWatchingUpdates.revision != localUpdateRevision) {
-            return@coroutineScope cachedContinueWatching
+            return@withContext cachedContinueWatching
         }
         val resolvedItems = if (hydratedItems.isNotEmpty()) {
             cachedContinueWatching = hydratedItems
@@ -2159,7 +2170,7 @@ class TraktRepository @Inject constructor(
             }
             cached
         }
-        return@coroutineScope resolvedItems
+        return@withContext resolvedItems
         } finally {
             continueWatchingFetching = false
             continueWatchingFetchingProfileId = null
@@ -3224,13 +3235,53 @@ class TraktRepository @Inject constructor(
         }
     }
 
+    /**
+     * Marking a title watched hides that exact Continue Watching entry everywhere it can come from
+     * (paused tracker playback, ARVIO Cloud progress, another device's snapshot, the disk cache).
+     * Only the exact entry is stamped: the movie, or the one episode, so the Up Next pointer for
+     * the following episode still shows. Progress saved after this moment (a rewatch) is newer
+     * than the stamp and shows again; [filterDismissedContinueWatchingItems] then clears it.
+     */
+    private val WATCHED_STAMP_TTL_MS = 30L * 24 * 60 * 60 * 1000
+
+    suspend fun markContinueWatchingEntryWatched(mediaType: MediaType, tmdbId: Int, season: Int?, episode: Int?) {
+        if (mediaType == MediaType.TV && (season == null || episode == null)) return
+        val key = buildContinueWatchingKey(mediaType, tmdbId, season, episode)
+        val now = System.currentTimeMillis()
+        context.settingsDataStore.edit { prefs ->
+            val map = parseDismissedMap(prefs[dismissedContinueWatchingKey()])
+            // Every completed episode lands here, so let old episode stamps go: a show-level
+            // dismissal keeps its own "tv:<id>" key, and month-old progress is long replaced.
+            map.entries.removeAll { (k, at) ->
+                k.startsWith("tv:") && k.count { it == ':' } == 3 && now - at > WATCHED_STAMP_TTL_MS
+            }
+            map[key] = now
+            prefs[dismissedContinueWatchingKey()] = encodeDismissedMap(map)
+        }
+    }
+
+    /** Unmarking a title watched lifts the stamp [markContinueWatchingEntryWatched] left. */
+    private suspend fun clearContinueWatchingEntryWatched(mediaType: MediaType, tmdbId: Int, season: Int?, episode: Int?) {
+        if (mediaType == MediaType.TV && (season == null || episode == null)) return
+        val key = buildContinueWatchingKey(mediaType, tmdbId, season, episode)
+        context.settingsDataStore.edit { prefs ->
+            val map = parseDismissedMap(prefs[dismissedContinueWatchingKey()])
+            if (map.remove(key) != null) {
+                if (map.isEmpty()) prefs.remove(dismissedContinueWatchingKey())
+                else prefs[dismissedContinueWatchingKey()] = encodeDismissedMap(map)
+            }
+        }
+    }
+
     suspend fun getDismissedContinueWatchingShowKeys(): Set<String> {
         val dismissed = loadDismissedContinueWatching()
         if (dismissed.isEmpty()) return emptySet()
         return dismissed.keys.mapNotNull { key ->
             when {
                 key.startsWith("movie:") -> key.substringAfterLast(':').toIntOrNull()?.let { "MOVIE:$it" }
-                key.startsWith("tv:") -> key.split(':').getOrNull(1)?.toIntOrNull()?.let { "TV:$it" }
+                // An episode-only stamp (a watched mark) must not hide the show's Up Next entry.
+                key.startsWith("tv:") -> key.split(':').takeIf { it.size == 2 }
+                    ?.get(1)?.toIntOrNull()?.let { "TV:$it" }
                 else -> null
             }
         }.toSet()
@@ -5384,3 +5435,10 @@ private object TraktRepoRegexes {
     val HOURS_REGEX = Regex("""(\d+)\s*h""")
     val MINS_REGEX = Regex("""(\d+)\s*m""")
 }
+
+/**
+ * The cloud copy of a Trakt token carries its expiry in epoch seconds, but the web app used to write
+ * milliseconds. Read as seconds that is year 50000, so a token imported from the web never refreshed
+ * ahead of time.
+ */
+internal fun traktExpirySeconds(raw: Long): Long = if (raw >= 100_000_000_000L) raw / 1000L else raw

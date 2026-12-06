@@ -210,7 +210,7 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.Locale
@@ -237,7 +237,6 @@ import dagger.hilt.android.EntryPointAccessors
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.PictureInPicture
-import androidx.mediarouter.app.MediaRouteChooserDialog
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -345,13 +344,14 @@ fun PlayerScreen(
     iptvSourceId: String? = null,
     viewModel: PlayerViewModel = hiltViewModel(),
     onBack: () -> Unit = {},
-    onPlayNext: (EpisodeIdentity, String?, String?, String?) -> Unit = { _, _, _, _ -> }
+    onPlayNext: (EpisodeIdentity, String?, String?, String?) -> Unit = { _, _, _, _ -> },
+    onOpenAddonSettings: (() -> Unit)? = null,
 ) {
     PlayerScreenContent(
         args = PlayerScreenArgs(
             mediaType, mediaId, seasonNumber, episodeNumber, tmdbSeasonNumber, tmdbEpisodeNumber,
             kitsuId, kitsuEpisodeNumber, imdbId, streamUrl, preferredAddonId, preferredSourceName,
-            preferredBingeGroup, startPositionMs, isLiveStream, iptvSourceId, onBack, onPlayNext
+            preferredBingeGroup, startPositionMs, isLiveStream, iptvSourceId, onBack, onPlayNext, onOpenAddonSettings
         ),
         viewModel = viewModel
     )
@@ -386,7 +386,8 @@ private data class PlayerScreenArgs(
     val isLiveStream: Boolean,
     val iptvSourceId: String?,
     val onBack: () -> Unit,
-    val onPlayNext: (EpisodeIdentity, String?, String?, String?) -> Unit
+    val onPlayNext: (EpisodeIdentity, String?, String?, String?) -> Unit,
+    val onOpenAddonSettings: (() -> Unit)? = null,
 )
 
 @OptIn(ExperimentalTvMaterial3Api::class)
@@ -399,7 +400,9 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         val previewBlock = com.arflix.tv.ui.components.TrailerPlaybackPool.fullPlayback()
         onDispose { previewBlock.close() }
     }
-    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val rawUiState by viewModel.uiState.collectAsStateWithLifecycle()
+    // A YouTube clip from a title's sources shows its own title and tracks (see asYouTubeClipView).
+    val uiState = remember(rawUiState) { rawUiState.asYouTubeClipView() }
     val latestUiState by rememberUpdatedState(uiState)
     val startupTrace = remember { com.arflix.tv.ui.screens.player.engine.exoplayer.PlaybackStartupTrace() }
     val clockFormat = rememberPlayerClockFormat()
@@ -413,6 +416,21 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     val castState by castManager.castState.collectAsStateWithLifecycle()
     val isCasting = castState is CastManager.CastState.Casting
     val castAvailable = castState !is CastManager.CastState.NotAvailable
+    // Own chooser listing Google Cast and DLNA TVs on the same Wi-Fi.
+    var showCastChooser by remember { mutableStateOf(false) }
+    if (showCastChooser) {
+        com.arflix.tv.cast.CastDeviceChooserDialog(
+            castManager = castManager,
+            canCast = { castManager.isCastableUrl(uiState.selectedStreamUrl) },
+            onDismiss = { showCastChooser = false }
+        )
+    }
+    val castError by castManager.castError.collectAsStateWithLifecycle()
+    LaunchedEffect(castError) {
+        val msgRes = castError ?: return@LaunchedEffect
+        android.widget.Toast.makeText(context, context.getString(msgRes), android.widget.Toast.LENGTH_LONG).show()
+        castManager.clearCastError()
+    }
     // Hide cast button for streams that require custom request headers (Authorization, Referer, etc.)
     // since the Chromecast default receiver fetches the URL directly without those headers.
     val streamNeedsHeaders = uiState.selectedStream
@@ -431,14 +449,17 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             (isLowRamPlaybackDevice || playbackMemoryClassMb <= 384)
     }
     val playbackMemoryBudget = remember(context) { com.arflix.tv.util.playbackMemoryBudget(context) }
-    val playbackBufferProfile = remember(isLowRamPlaybackDevice, playbackMemoryClassMb, deviceType, playbackMemoryBudget) {
+    // Read once per player: changing it rebuilds the player, so a change applies to the next title.
+    val playbackBufferSize = remember(context) { PlaybackBufferPrefs.vod(context).value }
+    val playbackBufferProfile = remember(isLowRamPlaybackDevice, playbackMemoryClassMb, deviceType, playbackMemoryBudget, playbackBufferSize) {
         buildPlaybackBufferProfile(
             memoryClassMb = playbackMemoryClassMb,
             isLowRamDevice = isLowRamPlaybackDevice,
             isTvDevice = deviceType == com.arflix.tv.util.DeviceType.TV
         ).let { it.copy(targetBufferBytes = minOf(it.targetBufferBytes, playbackMemoryBudget.maxPlaybackBytes)) }
+            .withSize(playbackBufferSize, runtimeHeapMb())
     }
-    // No device-name decoder guessing — matches NuvioTV, which is hardware-first for video and
+    // No device-name decoder guessing — hardware-first for video and
     // never branches on Build.MODEL/HARDWARE. The old (amlogic/sei/"Box R") heuristic force-fed
     // capable boxes to the FFmpeg *software* video decoder ("Box R" even caught the Homatics Box R
     // 4K Plus), causing audio-but-no-video → source skip. Video is now hardware-first for EVERY
@@ -714,7 +735,8 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     var subtitlePanelFocus by remember { mutableIntStateOf(0) } // 0=lang panel, 1=track panel
     // In-player subtitle settings panel state
     var showSubtitleSettings by remember { mutableStateOf(false) }
-    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Delay, 1=Size, 2=Vertical
+    var showBilingualSettingsDialog by remember { mutableStateOf(false) }
+    var subtitleSettingsRow by remember { mutableIntStateOf(0) }  // 0=Delay, 1=Size, 2=Vertical, 3=Bilingual
     var subtitleSyncOffsetMs by remember { mutableLongStateOf(0L) }
     var subtitleSizePct by remember { mutableIntStateOf(uiState.subtitleSizePct) }
     var subtitleVerticalPct by remember { mutableIntStateOf(uiState.subtitleVerticalPct) }
@@ -723,6 +745,42 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     }
     LaunchedEffect(uiState.subtitleVerticalPct) {
         subtitleVerticalPct = uiState.subtitleVerticalPct
+    }
+    // One path for D-pad, TV buttons and touch controls: update the visible overlay now, then
+    // persist the same clamped value for ordinary subtitles and the next playback session.
+    val updateSubtitleSize: (Int) -> Unit = { percent ->
+        subtitleSizePct = percent.coerceIn(50, 250)
+        viewModel.setSubtitleSizePct(subtitleSizePct)
+    }
+    val updateSubtitleVertical: (Int) -> Unit = { percent ->
+        subtitleVerticalPct = percent.coerceIn(1, 88)
+        viewModel.setSubtitleVerticalPct(subtitleVerticalPct)
+    }
+    val bilingualSettingsStore = remember {
+        com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualSubtitleSettingsStore.from(context)
+    }
+    val bilingualSettings by bilingualSettingsStore.settings.collectAsState()
+    val bilingualFrame by viewModel.translationManager.bilingualBus.frame.collectAsState()
+    var restartingStreamForBilingual by remember { mutableStateOf(false) }
+    fun bilingualTapEnabledNow(): Boolean =
+        bilingualSettingsStore.settings.value.smartEnabled || latestUiState.smartBilingualRequest.requestedForVideo
+    val stepBilingualSetting: (Int) -> Unit = { delta ->
+        val modes = listOf(
+            null,
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualGenerationMode.AUTO,
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualGenerationMode.MERGE,
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualGenerationMode.AI_TRANSLATE,
+        )
+        val curIdx = if (!bilingualSettings.smartEnabled) 0
+        else modes.indexOf(bilingualSettings.generationMode).coerceAtLeast(1)
+        val next = modes[(curIdx + delta + modes.size) % modes.size]
+        if (next == null) {
+            bilingualSettingsStore.update { it.copy(smartEnabled = false) }
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualPlayerBridge.stopSmartMode()
+        } else {
+            bilingualSettingsStore.update { it.copy(smartEnabled = true, generationMode = next) }
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualPlayerBridge.requestSmartMode()
+        }
     }
     var useVideoFrameSubtitleViewport by remember { mutableStateOf(false) }
     var hasActiveSubtitleCues by remember { mutableStateOf(false) }
@@ -779,6 +837,8 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     var bufferingStartTime by remember { mutableStateOf<Long?>(null) }
     val bufferingTimeoutMs = 25_000L // Mid-playback timeout for stuck buffering
     var userSelectedSourceManually by remember { mutableStateOf(false) }
+    // One hand-off per player screen: coming back from the external app must not reopen it.
+    var externalPlayerHandled by remember { mutableStateOf(false) }
     val allowStartupSourceFallback = true
     val allowMidPlaybackSourceFallback = false
     val initialBufferingTimeoutMs = remember(uiState.selectedStream, userSelectedSourceManually) {
@@ -1022,6 +1082,12 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         recordCurrentFailure: Boolean = true,
         reason: String = context.getString(R.string.player_fail_source_didnt_start)
     ): Boolean {
+        if (!uiState.autoSourceFailover) {
+            // Settings > Playback "Switch source automatically" is off: stay on this source
+            // and let the caller show why it failed, so the user can retry or pick another.
+            sourceFailoverLog("automatic source switching is off; staying on ${uiState.selectedStream.failoverSummary()} reason=$reason")
+            return false
+        }
         val streams = uiState.streams
         return if (streams.size <= 1) {
             sourceFailoverLog(
@@ -1242,6 +1308,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     // source): a URL first gets safe-audio (constrain channels + no tunneling), then audio-disabled
     // (video keeps playing). Each fires once per URL; cleared on new-source load.
     val safeAudioForcedUrls = remember { mutableSetOf<String>() }
+    val surroundFallbackUrls = remember { mutableSetOf<String>() }
     val audioDisabledForcedUrls = remember { mutableSetOf<String>() }
     fun dvStripEnabledNow(): Boolean =
         latestUiState.dolbyVisionCompatEnabled ||
@@ -1261,10 +1328,19 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
 
     // Sync by hearing (audiosync.ArvioAudioSync): every extractor also copies the playing stream's
     // audio to the audio sync — idle unless it is listening. DV stripping, when on, stays underneath.
+    // Bilingual subtitles: the second-subtitle text tap copies the text of every embedded subtitle
+    // track (selected or not) while the extractor demuxes it anyway, so the bilingual layer can
+    // merge a second embedded language without a second player/decoder or any AI call.
+    val embeddedSubtitleStore = remember { com.arflix.tv.ui.screens.player.subtitles.bilingual.EmbeddedSubtitleStore() }
     val audioTapExtractorsFactory = remember(dvStripExtractorsFactory) {
-        com.arflix.tv.ui.screens.player.audiosync.AudioSyncTaps.wrapExtractors(
-            dvStripExtractorsFactory ?: androidx.media3.extractor.DefaultExtractorsFactory()
-        ) { latestUiState.selectedStreamUrl }
+        com.arflix.tv.ui.screens.player.subtitles.bilingual.SubtitleTextTapExtractorsFactory(
+            com.arflix.tv.ui.screens.player.audiosync.AudioSyncTaps.wrapExtractors(
+                dvStripExtractorsFactory ?: androidx.media3.extractor.DefaultExtractorsFactory()
+            ) { latestUiState.selectedStreamUrl },
+            embeddedSubtitleStore,
+            currentSourceKey = { latestUiState.selectedStreamUrl },
+            enabledProvider = ::bilingualTapEnabledNow,
+        )
     }
 
     // Non-cached factory for heavy/debrid progressive streams to avoid disk I/O bottleneck.
@@ -1360,7 +1436,13 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         }
     }
 
-    val exoPlayer = remember(isConstrainedPlaybackDevice, preferExtensionDecoder, playbackBufferProfile) {
+    val compatibility = remember(activity) {
+        PlaybackCompatibility.session {
+            @Suppress("DEPRECATION")
+            activity?.windowManager?.defaultDisplay?.refreshRate
+        }
+    }
+    val exoPlayer = remember(isConstrainedPlaybackDevice, preferExtensionDecoder, playbackBufferProfile, compatibility) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 playbackBufferProfile.minBufferMs,
@@ -1401,7 +1483,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
                     parameters = buildUponParameters()
                         // Prefer original audio language when available
-                        .setPreferredAudioLanguage(uiState.preferredAudioLanguage.takeUnless { it.isBlank() || it.equals("none", ignoreCase = true) })
+                        .setPreferredAudioLanguages(*preferredAudioLanguageList(uiState.preferredAudioLanguage, uiState.secondaryAudioLanguage))
                         // Allow decoder fallback for unsupported codecs
                         .setAllowVideoMixedMimeTypeAdaptiveness(true)
                         .setAllowVideoNonSeamlessAdaptiveness(true)
@@ -1428,6 +1510,8 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 /* handleAudioFocus = */ true
             )
             .build().apply {
+                addAnalyticsListener(compatibility)
+                addListener(compatibility)
                 // Ensure volume is at maximum
                 volume = 1.0f
                 setVideoFrameMetadataListener { presentationTimeUs, _, format, _ ->
@@ -1443,6 +1527,16 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                         playbackFrameRate.onInputFormat(format.frameRate)
                         previewVideoFormat = format
                     }
+
+                    override fun onLoadStarted(
+                        eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
+                        mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
+                    ) {
+                        if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA && mediaLoadData.trackType != C.TRACK_TYPE_TEXT) {
+                            embeddedSubtitleStore.bindLoadSource(loadEventInfo.uri.toString())
+                        }
+                    }
                 })
 
                 // Add error listener to try next stream on codec errors
@@ -1451,6 +1545,11 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         currentPlaybackState = playbackState
                         if (playbackState == Player.STATE_READY) iptvVodGate.noteReady(System.currentTimeMillis())
+                        if (restartingStreamForBilingual &&
+                            (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED)
+                        ) {
+                            restartingStreamForBilingual = false
+                        }
                         if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                             duration = this@apply.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
                             currentSourceIsLive = this@apply.isCurrentMediaItemLive
@@ -1503,6 +1602,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
 
                     override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                         if (playerReleasedAtomic.get()) return
+                        restartingStreamForBilingual = false
                         // This device closed that session on purpose, so it says nothing about the source.
                         if (com.arflix.tv.network.isIptvStreamSessionClosed(error)) return
 
@@ -1686,6 +1786,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                                     (error as? androidx.media3.exoplayer.ExoPlaybackException)?.rendererFormat
                                 )
                             ) {
+                                compatibility.onRecovery(PlaybackCompatibility.Recovery.SOFTWARE)
                                 playbackStartupDiag(
                                     "audio recovery: software decoder after crash in $crashedAudioDecoder"
                                 )
@@ -1700,11 +1801,33 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                             }
 
                             // An encoded AudioTrack can fail without any MediaCodec crashing.
-                            // Retry through software PCM before constraining or disabling audio.
+                            // Try a compatible surround track before the normal PCM recovery.
                             val outputFailure = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
                                 error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
                             val failedFormat = (error as? androidx.media3.exoplayer.ExoPlaybackException)?.rendererFormat
+                                ?: this@apply.audioFormat
+                            val source = latestUiState.selectedStreamUrl.orEmpty()
+                            if (outputFailure && source.isNotBlank() && source !in surroundFallbackUrls) {
+                                val alternate = com.arflix.tv.ui.screens.player.engine.exoplayer.compatibleSurroundTrack(
+                                    failedFormat, this@apply.currentTracks
+                                )
+                                if (alternate != null) {
+                                    surroundFallbackUrls.add(source)
+                                    compatibility.onRecovery(PlaybackCompatibility.Recovery.SURROUND_TRACK)
+                                    val player = this@apply
+                                    val resumeAt = player.currentPosition.coerceAtLeast(0L)
+                                    val keepPlaying = player.playWhenReady
+                                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                        .setOverrideForType(alternate).build()
+                                    player.stop()
+                                    player.prepare()
+                                    player.seekTo(resumeAt)
+                                    player.playWhenReady = keepPlaying
+                                    return
+                                }
+                            }
                             if (outputFailure && aiRenderersFactory.blockAudioPassthrough(failedFormat)) {
+                                compatibility.onRecovery(PlaybackCompatibility.Recovery.PCM)
                                 playbackStartupDiag("audio recovery: PCM after failed passthrough ${failedFormat?.sampleMimeType}")
                                 val resumeAt = this@apply.currentPosition.coerceAtLeast(0L)
                                 val keepPlaying = this@apply.playWhenReady
@@ -1733,6 +1856,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                                 if (selector != null && currentUrl.isNotBlank() &&
                                     safeAudioForcedUrls.add(currentUrl)
                                 ) {
+                                    compatibility.onRecovery(PlaybackCompatibility.Recovery.CONSTRAINED)
                                     playbackStartupDiag("audio recovery: safe-audio for source")
                                     selector.parameters = selector.buildUponParameters()
                                         .setConstrainAudioChannelCountToDeviceCapabilities(true)
@@ -1745,6 +1869,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                                 if (selector != null && currentUrl.isNotBlank() &&
                                     audioDisabledForcedUrls.add(currentUrl)
                                 ) {
+                                    compatibility.onRecovery(PlaybackCompatibility.Recovery.DISABLED)
                                     playbackStartupDiag("audio recovery: audio-disabled for source")
                                     selector.parameters = selector.buildUponParameters()
                                         .setDisabledTrackTypes(setOf(C.TRACK_TYPE_AUDIO))
@@ -1929,8 +2054,9 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             }
     }
 
-    // Disabled for TV and mobile until seek previews are consistently reliable.
-    val seekThumbnailsEnabled = false
+    // Previews are made off the main player: a separate low-priority process decodes one keyframe
+    // at a time, and background preparation pauses on a thin buffer or dropped frames.
+    val seekThumbnailsEnabled = uiState.seekThumbnailsEnabled
     val useNativeSeekKeyframes = seekThumbnailsEnabled && uiState.selectedStreamUrl?.let {
         it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
     } == true &&
@@ -1996,7 +2122,11 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     }
 
     val controlsPreviewPosition = if (isControlScrubbing || seekInteraction.phase == SeekPhase.Exiting) scrubPreviewPosition else currentPosition
-    val previewTarget = if (seekInteraction.phase != SeekPhase.Idle) seekInteraction.targetMs else currentPosition
+    // Touch drags move by the pixel; previews use the 10-second cache bucket so a drag reuses
+    // frames instead of restarting a lookup on every move. The seek itself stays exact.
+    val previewTarget = if (seekInteraction.phase == SeekPhase.Idle) currentPosition
+        else if (seekInteraction.surface == SeekSurface.Touch) quantizeSeekPreviewPosition(seekInteraction.targetMs, duration)
+        else seekInteraction.targetMs
     val previewRequested = seekThumbnailsEnabled && !isCasting && !args.isLiveStream && hasPlaybackStarted && duration > 0L &&
         seekInteraction.browsing
     val previewFrameForTarget = seekPreviewFrame?.takeIf {
@@ -2052,8 +2182,14 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             seekPreviewProvider.warmWindow(previewTarget)
             return@LaunchedEffect
         }
-        seekPreviewProvider.cachedDisplayFrameAt(previewTarget)?.let { nearby ->
+        // Memory first (no I/O), so every scrub step shows a nearby picture at once.
+        seekPreviewProvider.memoryNearbyFrameAt(previewTarget)?.let { nearby ->
             if (seekPreviewProvider.matchesDisplayTarget(nearby, previewTarget)) seekPreviewFrame = nearby
+        }
+        if (!seekPreviewProvider.matchesDisplayTarget(seekPreviewFrame, previewTarget)) {
+            seekPreviewProvider.cachedDisplayFrameAt(previewTarget)?.let { nearby ->
+                if (seekPreviewProvider.matchesDisplayTarget(nearby, previewTarget)) seekPreviewFrame = nearby
+            }
         }
         if (previewStatus.capability == SeekPreviewCapability.UNAVAILABLE) return@LaunchedEffect
         delay(SEEK_PREVIEW_DEBOUNCE_MS)
@@ -2537,6 +2673,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     // Tracks the last confirmed position from the Chromecast so we can resume
     // ExoPlayer from it after disconnecting (remoteMediaClient is null by then).
     var lastCastPositionMs by remember { mutableStateOf(0L) }
+    var localPlaybackHandedOff by remember { mutableStateOf(false) }
 
     // When cast session starts: pause local ExoPlayer and hand the URL off to Chromecast.
     // When cast session ends: resume local ExoPlayer from the last reported cast position.
@@ -2545,8 +2682,12 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             is CastManager.CastState.Casting -> {
                 val url = uiState.selectedStreamUrl ?: return@LaunchedEffect
                 val posMs = if (!playerReleased) exoPlayer.currentPosition else 0L
-                if (!playerReleased) exoPlayer.pause()
-                if (!playerReleased) iptvVodGate.closeForCast(exoPlayer)
+                if (!playerReleased) {
+                    lastCastPositionMs = posMs
+                    localPlaybackHandedOff = true
+                    exoPlayer.pause()
+                    iptvVodGate.closeForCast(exoPlayer)
+                }
                 castManager.loadMedia(
                     url = url,
                     title = uiState.title,
@@ -2560,10 +2701,11 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 val resumePos = lastCastPositionMs
                 if (!playerReleased && iptvVodGate.reopenAfterCast(resumePos)) {
                     // The stream effect reopens it at the cast's last position.
-                } else if (!playerReleased && resumePos > 0L && !exoPlayer.isPlaying) {
+                } else if (!playerReleased && localPlaybackHandedOff && !exoPlayer.isPlaying) {
                     exoPlayer.seekTo(resumePos)
                     exoPlayer.play()
                 }
+                localPlaybackHandedOff = false
                 lastCastPositionMs = 0L
             }
             else -> Unit
@@ -2609,12 +2751,12 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         }
     }
 
-    LaunchedEffect(uiState.preferredAudioLanguage) {
+    LaunchedEffect(uiState.preferredAudioLanguage, uiState.secondaryAudioLanguage) {
         if (playerReleased) return@LaunchedEffect
         val trackSelector = exoPlayer.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
         if (trackSelector != null) {
             val params = trackSelector.buildUponParameters()
-                .setPreferredAudioLanguage(uiState.preferredAudioLanguage.takeUnless { it.isBlank() || it.equals("none", ignoreCase = true) })
+                .setPreferredAudioLanguages(*preferredAudioLanguageList(uiState.preferredAudioLanguage, uiState.secondaryAudioLanguage))
                 .build()
             trackSelector.parameters = params
         }
@@ -2632,12 +2774,12 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     // tag get skipped and playback falls back to the default track (often Russian on
     // multi-audio releases). We additionally match on the track label here so the user's
     // chosen language wins regardless of how the track was tagged.
-    LaunchedEffect(audioTracks, uiState.preferredAudioLanguage, userPickedAudioForStream) {
+    LaunchedEffect(audioTracks, uiState.preferredAudioLanguage, uiState.secondaryAudioLanguage, userPickedAudioForStream) {
         if (playerReleased || userPickedAudioForStream) return@LaunchedEffect
         if (audioTracks.size < 2) return@LaunchedEffect
-        val preferred = uiState.preferredAudioLanguage.trim()
-        if (preferred.isBlank() || preferred.equals("none", ignoreCase = true)) return@LaunchedEffect
-        val matchIndex = findPreferredAudioTrackIndex(audioTracks, preferred)
+        val matchIndex = pickAudioTrackByLanguage(
+            audioTracks, uiState.preferredAudioLanguage, uiState.secondaryAudioLanguage, ::findPreferredAudioTrackIndex
+        )
         if (matchIndex == null || matchIndex == selectedAudioIndex) return@LaunchedEffect
         audioTracks.getOrNull(matchIndex)?.let { track ->
             applyAudioTrackSelection(exoPlayer, track, audioTracks)?.let {
@@ -2676,6 +2818,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     }
                 }
                 val modeHandled = com.arflix.tv.util.FrameRateUtils.matchFrameRateAndWait(targetActivity, fps)
+                compatibility.onFrameRateRequest(fps)
                 if (!modeHandled && !playerReleased && android.os.Build.VERSION.SDK_INT >= 31) {
                     frameRateSurface?.takeIf { it.isValid }?.let { surface ->
                         runCatching {
@@ -2734,12 +2877,62 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
         }
     }
 
+    var wasBilingualTapActive by remember { mutableStateOf(bilingualTapEnabledNow()) }
+    LaunchedEffect(
+        bilingualSettings.smartEnabled,
+        uiState.smartBilingualRequest.requestedForVideo,
+        uiState.selectedStreamUrl,
+    ) {
+        val now = bilingualTapEnabledNow()
+        if (!now || uiState.selectedStreamUrl == null) {
+            restartingStreamForBilingual = false
+            embeddedSubtitleStore.clear()
+        } else if (!wasBilingualTapActive && hasPlaybackStarted && !isCasting &&
+            embeddedSubtitleStore.tracks().isEmpty() &&
+            uiState.subtitles.any { it.isEmbedded && !it.isBitmap } &&
+            exoPlayer.playbackState != Player.STATE_IDLE &&
+            exoPlayer.currentMediaItem != null &&
+            iptvVodGate.session == null
+        ) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = exoPlayer.isPlaying
+            viewModel.translationManager.bilingualNotice.value =
+                com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualNotice(
+                    com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualNotice.Kind.RESTARTING_FOR_BILINGUAL
+                )
+            embeddedSubtitleStore.openSource(
+                exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString() ?: uiState.selectedStreamUrl
+            )
+            exoPlayer.stop()
+            exoPlayer.seekTo(pos)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = wasPlaying
+            restartingStreamForBilingual = exoPlayer.playbackState != Player.STATE_READY
+        }
+        wasBilingualTapActive = now
+    }
+    DisposableEffect(embeddedSubtitleStore) {
+        onDispose { embeddedSubtitleStore.clear() }
+    }
+
     // Update player when stream URL changes. Attach currently-known external subtitle tracks once,
     // then switch subtitle tracks via track overrides (no media source rebuild needed).
     LaunchedEffect(uiState.selectedStreamUrl, uiState.streamSelectionNonce, exitTransition.isExiting, iptvVodGate.reopenSignal) {
         if (playerReleased || exitTransition.isExiting) return@LaunchedEffect
         val url = uiState.selectedStreamUrl
         if (BuildConfig.DEBUG) {
+        }
+        if (url != null && uiState.externalPlayer && !args.isLiveStream && !externalPlayerHandled) {
+            externalPlayerHandled = true
+            val headers = uiState.selectedStream?.behaviorHints?.proxyHeaders?.request.orEmpty().safePlaybackHeaders()
+            val title = listOfNotNull(uiState.title.takeIf { it.isNotBlank() }, uiState.episodeTitle?.takeIf { it.isNotBlank() })
+                .joinToString(" · ")
+            if (ExternalPlayerLauncher.launch(context, url, title, headers, args.startPositionMs ?: 0L)) {
+                exoPlayer.stop()
+                args.onBack()
+                return@LaunchedEffect
+            }
+            android.widget.Toast.makeText(context, R.string.external_player_missing, android.widget.Toast.LENGTH_LONG).show()
         }
         if (url != null) {
             startupTrace.begin()
@@ -2769,6 +2962,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
 
             val isNewStartupSource = startupUrlLock != url
             if (isNewStartupSource) {
+                val hadSurroundFallback = startupUrlLock?.let(surroundFallbackUrls::contains) == true
                 startupUrlLock = url
                 startupRecoverAttempted = false
                 startupHardFailureReported = false
@@ -2781,6 +2975,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 blackVideoRecoveryStage = 0
                 blackVideoReadySinceMs = null
                 firstVideoFrameRendered = false
+                compatibility.reset()
                 val selector = exoPlayer.trackSelector as? androidx.media3.exoplayer.trackselection.DefaultTrackSelector
                 selector?.let {
                     // Reset per-source track state, then re-apply any audio-recovery rung this
@@ -2789,6 +2984,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     val audioDisabled = audioDisabledForcedUrls.contains(url)
                     val safeAudio = safeAudioForcedUrls.contains(url)
                     it.parameters = it.buildUponParameters()
+                        .apply { if (hadSurroundFallback) clearOverridesOfType(C.TRACK_TYPE_AUDIO) }
                         .setPreferredVideoMimeType(null)
                         .setExceedVideoConstraintsIfNecessary(allowVideoExceedCodecCapabilities)
                         .setExceedAudioConstraintsIfNecessary(allowAudioExceedCodecCapabilities)
@@ -2913,6 +3109,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
             val resumePosition = iptvVodReopen?.positionMs ?: uiState.savedPosition
             placeholderCheckedSource = null
             currentSourceIsLive = args.isLiveStream
+            embeddedSubtitleStore.openSource(mediaItem.localConfiguration?.uri?.toString() ?: url)
             if (resumePosition > 0L) {
                 exoPlayer.setMediaSource(mediaSource, resumePosition)
             } else {
@@ -3103,6 +3300,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
             val mediaItem = mediaItemBuilder.build()
+            embeddedSubtitleStore.openSource(mediaItem.localConfiguration?.uri?.toString() ?: url)
             if (iptvVodGate.session != null) {
                 val urlLower = url.lowercase()
                 iptvVodGate.rebuildForSubtitle(exoPlayer) { iptvVodSession ->
@@ -3222,6 +3420,20 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
     // Sync in-player subtitle delay with the renderer factory (microseconds = ms * 1000)
     LaunchedEffect(subtitleSyncOffsetMs) {
         aiRenderersFactory.syncOffsetUs.set(subtitleSyncOffsetMs * 1000L)
+    }
+    // Every subtitle track has its own timing, so a manual delay tuned for one track is not
+    // carried over to another (e.g. an addon subtitle -> the embedded one). A retimed copy of the
+    // same track keeps the delay, and turning subtitles off and back on to the same track too.
+    val subtitleDelayKey = subtitleDelayTrackKey(uiState.selectedSubtitle)
+    var lastSubtitleDelayKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(subtitleDelayKey) {
+        if (subtitleDelayKey != null) {
+            val previous = lastSubtitleDelayKey
+            if (previous != null && previous != subtitleDelayKey && subtitleSyncOffsetMs != 0L) {
+                subtitleSyncOffsetMs = 0L
+            }
+            lastSubtitleDelayKey = subtitleDelayKey
+        }
     }
 
     // When cast starts: keep controls permanently visible.
@@ -4012,22 +4224,31 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                                 true
                             }
                             Key.DirectionDown -> {
-                                subtitleSettingsRow = (subtitleSettingsRow + 1).coerceAtMost(2)
+                                subtitleSettingsRow = (subtitleSettingsRow + 1).coerceAtMost(3)
                                 true
                             }
                             Key.DirectionLeft -> {
                                 when (subtitleSettingsRow) {
                                     0 -> subtitleSyncOffsetMs = (subtitleSyncOffsetMs - SUBTITLE_OFFSET_STEP_MS).coerceAtLeast(-MAX_SUBTITLE_OFFSET_MS)
-                                    1 -> subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50)
-                                    2 -> subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0)
+                                    1 -> updateSubtitleSize(subtitleSizePct - 10)
+                                    2 -> updateSubtitleVertical(subtitleVerticalPct - 1)
+                                    3 -> stepBilingualSetting(-1)
                                 }
                                 true
                             }
                             Key.DirectionRight -> {
                                 when (subtitleSettingsRow) {
                                     0 -> subtitleSyncOffsetMs = (subtitleSyncOffsetMs + SUBTITLE_OFFSET_STEP_MS).coerceAtMost(MAX_SUBTITLE_OFFSET_MS)
-                                    1 -> subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300)
-                                    2 -> subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50)
+                                    1 -> updateSubtitleSize(subtitleSizePct + 10)
+                                    2 -> updateSubtitleVertical(subtitleVerticalPct + 1)
+                                    3 -> stepBilingualSetting(1)
+                                }
+                                true
+                            }
+                            Key.Enter, Key.DirectionCenter -> {
+                                if (subtitleSettingsRow == 3) {
+                                    showSubtitleSettings = false
+                                    showBilingualSettingsDialog = true
                                 }
                                 true
                             }
@@ -4357,8 +4578,9 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                         // subtitle, so there is nothing to hide either. The in-player reference
                         // clears provisionalMatch when it takes the track, which is what re-enables
                         // hiding for the rest of the scan.
-                        visibility = if (uiState.isFindingBestMatch && !uiState.isAiTranslating &&
-                            uiState.provisionalMatch == null
+                        visibility = if (uiState.smartBilingualActive ||
+                            (uiState.isFindingBestMatch && !uiState.isAiTranslating &&
+                                uiState.provisionalMatch == null)
                         ) {
                             android.view.View.INVISIBLE
                         } else {
@@ -4367,6 +4589,36 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     }
                 },
                 modifier = Modifier.fillMaxSize()
+            )
+
+            // Bilingual subtitles: the smart bilingual layer draws the two lines above the video.
+            // Fed by the same single text track; ordinary subtitle tracks (including standalone AI)
+            // are drawn by the PlayerView's SubtitleView above.
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.SmartBilingualController(
+                viewModel = viewModel,
+                uiState = uiState,
+                store = embeddedSubtitleStore,
+                audioLanguage = { exoPlayer.audioFormat?.language },
+                restartingStream = restartingStreamForBilingual,
+            )
+            com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualSubtitleOverlay(
+                manager = viewModel.translationManager,
+                aiActive = uiState.smartBilingualActive,
+                hidden = false,
+                isInPictureInPicture = isInPipMode,
+                modifier = Modifier.fillMaxSize(),
+                // Player-local values make the TV +/- controls visible before the DataStore write
+                // completes; the same numbers are what ordinary subtitles use.
+                legacyAppearance = com.arflix.tv.ui.screens.player.subtitles.bilingual.LegacySubtitleAppearance(
+                    size = subtitleSizePref,
+                    sizePercent = subtitleSizePct,
+                    color = subtitleColorPref,
+                    position = subtitleOffsetPref,
+                    verticalPercent = subtitleVerticalPct,
+                    style = subtitleStylePref,
+                    font = subtitleFontPref,
+                    stylized = subtitleStylizedPref,
+                ),
             )
         }
 
@@ -4655,9 +4907,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     if (isCasting) {
                         castManager.disconnect()
                     } else {
-                        val dialog = MediaRouteChooserDialog(context)
-                        dialog.routeSelector = castManager.getRouteSelector()
-                        dialog.show()
+                        showCastChooser = true
                     }
                 },
                 onRetryPlayback = {
@@ -4666,6 +4916,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                 onReloadStreams = {
                     viewModel.reloadStreams()
                 },
+                onOpenAddons = args.onOpenAddonSettings,
                 onUpdateAutoplay = { enabled ->
                     viewModel.setAutoPlayNext(enabled)
                 },
@@ -4700,17 +4951,10 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     subtitleSyncOffsetMs = delayMs
                 },
                 subtitleSizePct = subtitleSizePct,
-                onUpdateSubtitleSize = { sizePct ->
-                    val clamped = sizePct.coerceIn(50, 250)
-                    subtitleSizePct = clamped
-                    viewModel.setSubtitleSizePct(clamped)
-                },
+                onUpdateSubtitleSize = updateSubtitleSize,
                 subtitleVerticalPct = subtitleVerticalPct,
-                hasActiveSubtitleCues = hasActiveSubtitleCues,
-                onUpdateSubtitleVerticalPosition = { vertPct ->
-                    subtitleVerticalPct = vertPct
-                    viewModel.setSubtitleVerticalPct(vertPct)
-                },
+                hasActiveSubtitleCues = hasActiveSubtitleCues || (uiState.smartBilingualActive && bilingualFrame != null),
+                onUpdateSubtitleVerticalPosition = updateSubtitleVertical,
                 onUpdateSubtitlePreload = { enabled ->
                     viewModel.setSubtitlePreloadEnabled(enabled)
                 },
@@ -4795,7 +5039,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                         val isPaused = hasPlaybackStarted && !isPlaying && !isBuffering
 
                         PlayerMetadataChrome(
-                            uiState = uiState,
+                            playerUiState = uiState,
                             mediaType = args.mediaType,
                             seasonNumber = args.seasonNumber,
                             episodeNumber = args.episodeNumber,
@@ -4848,9 +5092,7 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                                                 if (isCasting) {
                                                     castManager.disconnect()
                                                 } else {
-                                                    val dialog = MediaRouteChooserDialog(context)
-                                                    dialog.routeSelector = castManager.getRouteSelector()
-                                                    dialog.show()
+                                                    showCastChooser = true
                                                 }
                                             },
                                         contentAlignment = Alignment.Center
@@ -5301,10 +5543,27 @@ private fun PlayerScreenContent(args: PlayerScreenArgs, viewModel: PlayerViewMod
                     onRowSelect = { subtitleSettingsRow = it },
                     onOffsetDecrease = { subtitleSyncOffsetMs = (subtitleSyncOffsetMs - SUBTITLE_OFFSET_STEP_MS).coerceAtLeast(-MAX_SUBTITLE_OFFSET_MS) },
                     onOffsetIncrease = { subtitleSyncOffsetMs = (subtitleSyncOffsetMs + SUBTITLE_OFFSET_STEP_MS).coerceAtMost(MAX_SUBTITLE_OFFSET_MS) },
-                    onSizeDecrease = { subtitleSizePct = (subtitleSizePct - 10).coerceAtLeast(50) },
-                    onSizeIncrease = { subtitleSizePct = (subtitleSizePct + 10).coerceAtMost(300) },
-                    onVerticalDecrease = { subtitleVerticalPct = (subtitleVerticalPct - 1).coerceAtLeast(0) },
-                    onVerticalIncrease = { subtitleVerticalPct = (subtitleVerticalPct + 1).coerceAtMost(50) }
+                    onSizeDecrease = { updateSubtitleSize(subtitleSizePct - 10) },
+                    onSizeIncrease = { updateSubtitleSize(subtitleSizePct + 10) },
+                    onVerticalDecrease = { updateSubtitleVertical(subtitleVerticalPct - 1) },
+                    onVerticalIncrease = { updateSubtitleVertical(subtitleVerticalPct + 1) },
+                    bilingualValue = com.arflix.tv.ui.screens.player.subtitles.bilingual.bilingualSummaryValue(bilingualSettings),
+                    onBilingualPrevious = { stepBilingualSetting(-1) },
+                    onBilingualNext = { stepBilingualSetting(1) },
+                    onOpenBilingualSettings = {
+                        showSubtitleSettings = false
+                        showBilingualSettingsDialog = true
+                    },
+                )
+            }
+
+            if (showBilingualSettingsDialog) {
+                com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualSettingsDialog(
+                    onDismiss = { showBilingualSettingsDialog = false },
+                    aiAvailable = uiState.isAiAvailable || uiState.isAiTranslating,
+                    aiTranslating = uiState.isAiTranslating,
+                    onEnableAiTranslation = { viewModel.activateAiTranslation() },
+                    inPlayer = true,
                 )
             }
 
@@ -6171,7 +6430,12 @@ private fun getFullLanguageName(code: String?): String {
 
     val mapped = when {
         normalizedCode in listOf("en", "eng", "english") -> "English"
-        normalizedCode in listOf("es", "spa", "spanish") -> "Spanish"
+        normalizedCode in listOf("es", "spa", "spanish", "spn") -> "Spanish"
+        // OpenSubtitles' own two-letter codes
+        normalizedCode == "sp" -> "Spanish (Spain)"
+        normalizedCode == "ea" -> "Spanish (Latin America)"
+        normalizedCode == "pb" -> "Portuguese (Brazil)"
+        normalizedCode == "ze" -> "Chinese (Bilingual)"
         normalizedCode in listOf("es-419", "es-la") -> "Spanish (Latin America)"
         normalizedCode in listOf("es-es") -> "Spanish (Spain)"
         normalizedCode in listOf("nl", "nld", "dut", "dutch") -> "Dutch"
@@ -6481,10 +6745,11 @@ private fun SubtitleMenu(
                                         .fillMaxHeight(),
                                     contentAlignment = Alignment.Center
                                 ) {
+                                    // Row 0 on the left is "Off": say so instead of a lone dash.
                                     Text(
-                                        text = "—",
+                                        text = stringResource(R.string.mplayer_subtitles_off),
                                         style = ArflixTypography.caption,
-                                        color = TextSecondary.copy(alpha = 0.3f)
+                                        color = TextSecondary.copy(alpha = 0.5f)
                                     )
                                 }
                             } else {
@@ -7278,6 +7543,15 @@ private const val ADDON_SUB_ID_PREFIX = "arvio-addon-sub:"
 private fun isSameSubtitleTrack(selected: Subtitle?, rowId: String): Boolean =
     selected != null && (selected.id == rowId || selected.id == rowId + RETIMED_SUBTITLE_ID_SUFFIX)
 
+/**
+ * Identity of the base subtitle track for the manual subtitle delay: the delay resets when this
+ * changes. A retimed copy maps to the same key as its source track; null when subtitles are off.
+ */
+internal fun subtitleDelayTrackKey(subtitle: Subtitle?): String? = subtitle?.let { sub ->
+    if (sub.isEmbedded) "embedded|${sub.id}"
+    else "${sub.provider}|${sub.id.removeSuffix(RETIMED_SUBTITLE_ID_SUFFIX)}"
+}
+
 /** True when [selected] is [rowId]'s retimed copy. */
 private fun isRetimedCopyOf(selected: Subtitle?, rowId: String): Boolean =
     selected?.id == rowId + RETIMED_SUBTITLE_ID_SUFFIX
@@ -7773,7 +8047,7 @@ private fun buildSeekPreviewCacheIdentity(
 
 @Composable
 internal fun PlayerMetadataChrome(
-    uiState: PlayerUiState,
+    playerUiState: PlayerUiState,
     mediaType: MediaType,
     seasonNumber: Int?,
     episodeNumber: Int?,
@@ -7781,6 +8055,8 @@ internal fun PlayerMetadataChrome(
     accentColor: Color,
     modifier: Modifier = Modifier
 ) {
+    // A YouTube clip picked from a title's sources shows its own name, not the title's logo and plot.
+    val uiState = playerUiState.asYouTubeClipChrome()
     val displayTitle = when {
         mediaType == MediaType.TV && !uiState.episodeTitle.isNullOrBlank() -> uiState.episodeTitle
         else -> uiState.title
@@ -7978,7 +8254,11 @@ private fun PlayerSubtitleSettingsPanel(
     onSizeDecrease: () -> Unit,
     onSizeIncrease: () -> Unit,
     onVerticalDecrease: () -> Unit,
-    onVerticalIncrease: () -> Unit
+    onVerticalIncrease: () -> Unit,
+    bilingualValue: String = "",
+    onBilingualPrevious: (() -> Unit)? = null,
+    onBilingualNext: (() -> Unit)? = null,
+    onOpenBilingualSettings: (() -> Unit)? = null,
 ) {
     val accent = LocalAccentColorOverride.current ?: Color.White
 
@@ -8027,6 +8307,21 @@ private fun PlayerSubtitleSettingsPanel(
             onDecrease = onVerticalDecrease,
             onIncrease = onVerticalIncrease
         )
+        if (onOpenBilingualSettings != null) {
+            PlayerSubtitleSettingRow(
+                label = com.arflix.tv.ui.screens.player.subtitles.bilingual.bt("Bilingual Subtitles"),
+                value = bilingualValue,
+                selected = selectedRow == 3,
+                accent = accent,
+                onClick = {
+                    onRowSelect(3)
+                    onOpenBilingualSettings()
+                },
+                onValueClick = onOpenBilingualSettings,
+                onDecrease = { onBilingualPrevious?.invoke() },
+                onIncrease = { onBilingualNext?.invoke() },
+            )
+        }
     }
 }
 
@@ -8039,7 +8334,8 @@ private fun PlayerSubtitleSettingRow(
     accent: Color,
     onClick: () -> Unit,
     onDecrease: () -> Unit,
-    onIncrease: () -> Unit
+    onIncrease: () -> Unit,
+    onValueClick: (() -> Unit)? = null,
 ) {
     val rowBg = if (selected) Color.White.copy(alpha = 0.08f) else Color.Transparent
     val valueColor = if (selected) accent else Color.White
@@ -8086,7 +8382,16 @@ private fun PlayerSubtitleSettingRow(
             Text(
                 text = value,
                 style = ArflixTypography.body.copy(fontWeight = FontWeight.Bold, fontSize = 16.sp),
-                color = valueColor
+                color = valueColor,
+                modifier = if (onValueClick != null) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onValueClick
+                    )
+                } else {
+                    Modifier
+                }
             )
             Box(
                 modifier = Modifier

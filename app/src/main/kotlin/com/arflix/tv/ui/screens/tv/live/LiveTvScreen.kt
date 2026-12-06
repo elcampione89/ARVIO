@@ -1,6 +1,10 @@
+@file:OptIn(kotlinx.coroutines.FlowPreview::class)
+
 @file:Suppress("UnsafeOptInUsageError")
 
 package com.arflix.tv.ui.screens.tv.live
+
+import com.arflix.tv.util.replaceLiteral
 
 import com.arflix.tv.network.iptvProviderCooldownMs
 import com.arflix.tv.network.IptvProviderRequestGuard
@@ -65,6 +69,7 @@ import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.unit.sp
 import com.arflix.tv.ui.theme.TextPrimary
@@ -104,7 +109,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -133,6 +138,7 @@ import com.arflix.tv.ui.screens.tv.live.aisubs.LiveSubtitleSession
 import com.arflix.tv.ui.screens.tv.live.aisubs.LiveSubtitleStyle
 import com.arflix.tv.ui.screens.tv.live.aisubs.autoLiveAiSubsDelayMs
 import com.arflix.tv.ui.screens.tv.live.aisubs.SubtitleLookaheadLoadControl
+import com.arflix.tv.ui.screens.player.withSize
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -171,6 +177,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
@@ -221,8 +232,11 @@ private const val SportsGuideScanBatchSize = 8_192
 // requests. One step per this interval is still far faster than anyone zaps.
 private const val MinZapIntervalMs = 150L
 private const val CatchupUrlAnchorGranularityMs = 60_000L
+private const val CatchupSeekReopenAfterMs = 6_000L
 private const val IptvPlaybackUserAgent = "VLC/3.0.20 LibVLC/3.0.20"
 private const val VisibleGuidePastWindowMs = 48L * 60L * 60_000L
+/** How far ahead one channel's schedule (the Guide panel) reads from the local guide index. */
+private const val ChannelScheduleFutureWindowMs = 4L * 24L * 60L * 60_000L
 private const val VisibleGuideFutureWindowMs = 12L * 60L * 60_000L
 private const val EpgGuideLookupTimeoutMs = 2_500L
 
@@ -300,6 +314,8 @@ internal fun loadPagedChannelWindow(
     recents: List<String>,
     excludedGroups: Set<String> = emptySet(),
     providerId: String? = null,
+    /** "All channels" across every source: show a channel several sources carry once. */
+    hideMergedCopies: Boolean = false,
 ): List<IptvChannel> {
     val favoriteChannels = if (categoryId == "fav") {
         val favoriteRank = favorites.withIndex().associate { (index, id) -> id to index }
@@ -349,14 +365,18 @@ internal fun loadPagedChannelWindow(
 
     val providerWindow = when (categoryId) {
         "fav", "recent" -> emptyList()
-        "all" -> repository.pagedChannelWindow(
-            providerId?.removePrefix("source:")?.takeIf { it != "all" },
-            null,
-            // Pagination grows a prefix. An anchored SQL offset permanently hides earlier rows.
-            0,
-            pageLimit,
-            excludedGroups,
-        )
+        "all" -> {
+            val playlistId = providerId?.removePrefix("source:")?.takeIf { it != "all" }
+            repository.pagedChannelWindow(
+                playlistId,
+                null,
+                // Pagination grows a prefix. An anchored SQL offset permanently hides earlier rows.
+                0,
+                pageLimit,
+                excludedGroups,
+                hideMergedCopies = hideMergedCopies && playlistId == null,
+            )
+        }
         else -> {
             val resolvedGroup = resolvePagedGroup(categoryId, groupCounts, tree)
                 ?: return emptyList()
@@ -389,6 +409,37 @@ internal fun loadPagedChannelWindow(
         recentChannels = recentChannels,
         limit = pageLimit,
     )
+}
+
+/** Channels hidden from "All channels" because an earlier source carries them (issue #1058). */
+internal class MergedSourceCopies(val count: Int, val memoryIds: Set<String>)
+
+/**
+ * Large lists are paged from the channel store, which marks copies itself, so only their
+ * number is needed. Lists held in memory are checked here, off the main thread.
+ */
+@Composable
+internal fun rememberMergedSourceCopies(
+    repository: IptvRepository,
+    enabled: Boolean,
+    pagedTotal: Int,
+    snapshotLoadedAt: Any?,
+    channels: List<EnrichedChannel>,
+    excludedGroups: Set<String>,
+): MergedSourceCopies {
+    val pagedCount by produceState(0, enabled, pagedTotal, snapshotLoadedAt) {
+        value = if (enabled && pagedTotal > 0) withContext(Dispatchers.IO) { repository.pagedMergedCopyCount() } else 0
+    }
+    val memoryIds by produceState(emptySet<String>(), enabled, pagedTotal, channels, excludedGroups) {
+        value = if (enabled && pagedTotal == 0) {
+            withContext(Dispatchers.Default) { mergedSourceCopyIds(channels, excludedGroups) }
+        } else {
+            emptySet()
+        }
+    }
+    return remember(pagedCount, memoryIds, pagedTotal) {
+        MergedSourceCopies(if (pagedTotal > 0) pagedCount else memoryIds.size, memoryIds)
+    }
 }
 
 /**
@@ -456,8 +507,8 @@ private fun EnrichedChannel.guideFallbackKeys(): List<String> {
         "name",
         name
             .substringAfter('|', missingDelimiterValue = name)
-            .replace(LiveTvScreenRegexes.QUALITY_REMOVAL, " ")
-            .replace(LiveTvScreenRegexes.MULTI_SPACE, " ")
+            .replaceLiteral(LiveTvScreenRegexes.QUALITY_REMOVAL, " ")
+            .replaceLiteral(LiveTvScreenRegexes.MULTI_SPACE, " ")
             .trim()
     )
 
@@ -595,23 +646,25 @@ fun LiveTvScreen(
     val showTopBar = !isTouchDevice
     val contentTopPadding = if (showTopBar) LiveDims.ContentTopInset else 0.dp
     val coroutineScope = rememberCoroutineScope()
+    // Ticks on each minute boundary. Every tick recomposes the whole Live TV screen,
+    // and guide times are shown to the minute, so a 30-second tick only doubled the
+    // work without changing anything on screen.
     val guideClockMillis by produceState(initialValue = System.currentTimeMillis()) {
         while (true) {
-            delay(30_000L)
+            delay(liveClockDelayToNextMinute(System.currentTimeMillis()))
             value = System.currentTimeMillis()
         }
     }
     var selectedCategoryId by rememberSaveable {
-        mutableStateOf(state.tvSession.lastGroupName.takeIf { it.isNotBlank() } ?: "all")
+        mutableStateOf(
+            LiveTvStartup.startupCategoryHint(
+                lastGroupName = state.tvSession.lastGroupName,
+                hasFavorites = state.snapshot.favoriteChannels.isNotEmpty(),
+            )
+        )
     }
     var currentMode by rememberSaveable {
-        mutableStateOf(
-            if (isTouchDevice && initialChannelId == null && initialStreamUrl == null) {
-                LiveTvStartup.LiveTvMode.GroupHome
-            } else {
-                LiveTvStartup.LiveTvMode.Guide
-            }
-        )
+        mutableStateOf(LiveTvStartup.initialMode(isTouchDevice, initialChannelId, initialStreamUrl))
     }
     var startupCategoryApplied by rememberSaveable { mutableStateOf(false) }
     var selectedProviderId by rememberSaveable { mutableStateOf("all") }
@@ -1044,62 +1097,7 @@ fun LiveTvScreen(
         state.snapshot.groupOrder,
         selectedProviderId,
     ) {
-        val rawGroups = if (playlistCategorySections.isNotEmpty()) {
-            if (selectedProviderId != "all") {
-                val targetId = selectedProviderId.removePrefix("source:")
-                playlistCategorySections
-                    .filter { it.id == selectedProviderId || it.id == targetId || it.id == "source:$selectedProviderId" }
-                    .flatMap { it.categories }
-            } else {
-                playlistCategorySections.flatMap { it.categories }
-            }
-        } else {
-            val base = if (selectedProviderId != "all") {
-                val targetId = selectedProviderId.removePrefix("source:")
-                visibleEnrichedState.value.tree.global.categories.filter {
-                    it.playlistId == selectedProviderId || it.playlistId == targetId
-                }
-            } else {
-                visibleEnrichedState.value.tree.global.categories.ifEmpty {
-                    visibleEnrichedState.value.tree.countries.categories
-                }
-            }
-            base
-        }
-
-        val hiddenCategoryIds = visibleEnrichedState.value.tree.hidden.categories.mapTo(HashSet()) { it.id }
-
-        val filtered = visibleMobileGroups(rawGroups, hiddenCategoryIds, hiddenGroupSet)
-
-        if (state.snapshot.groupOrder.isEmpty()) {
-            filtered
-        } else {
-            val orderMap = state.snapshot.groupOrder.asSequence()
-                .flatMap { rawOrder ->
-                    val trimmed = rawOrder.trim()
-                    val gName = com.arflix.tv.data.model.PlaylistGroupKey(trimmed).groupName
-                    sequenceOf(trimmed, playlistGroupLabel(gName))
-                }
-                .distinct()
-                .withIndex()
-                .associate { (index, key) -> key to index }
-
-            filtered.sortedWith(
-                compareBy<LiveCategory> { category ->
-                    val groupName = category.playlistGroupName ?: category.label
-                    val playlistId = category.playlistId.orEmpty()
-                    val compositeKey = if (playlistId.isNotBlank()) {
-                        com.arflix.tv.data.model.PlaylistGroupKey.build(playlistId, groupName)
-                    } else null
-
-                    val label = playlistGroupLabel(groupName)
-                    (compositeKey?.let { orderMap[it] })
-                        ?: orderMap[label]
-                        ?: orderMap[category.label]
-                        ?: Int.MAX_VALUE
-                }
-            )
-        }
+        liveMobileGroupList(visibleEnrichedState.value.tree, playlistCategorySections, hiddenGroupSet, state.snapshot.groupOrder, selectedProviderId)
     }
     // Selected category (persist across nav). Defaults to "all".
     val hasProfile = currentProfile != null
@@ -1126,6 +1124,25 @@ fun LiveTvScreen(
     // Category names set in ARVIO Web Settings; keys keep the playlist's own names.
     val liveGroupNames by remember(viewModel) { viewModel.iptvRepository.observeGroupNames() }
         .collectAsStateWithLifecycle(initialValue = emptyMap())
+    // The user's guide fixes: a channel showing another channel's guide (or none), and
+    // per-playlist time offsets. Applied where the guide is read, never to stored data.
+    val guideFixes by remember(viewModel) { viewModel.iptvRepository.observeGuideFixes() }
+        .collectAsStateWithLifecycle(initialValue = com.arflix.tv.data.repository.IptvGuideFixes())
+    // Issue #1058: a channel that several sources carry shows once in "All channels";
+    // the source picker and the automatic failover reach the other copies.
+    val mergeSourceChannelsSetting by remember(viewModel) { viewModel.iptvRepository.observeMergeSourceChannels() }
+        .collectAsStateWithLifecycle(initialValue = true)
+    val mergeSourceChannels = mergeSourceChannelsSetting && selectedProviderId == "all" && providerFilters.size > 2
+    val mergedCopies = rememberMergedSourceCopies(
+        repository = viewModel.iptvRepository,
+        enabled = mergeSourceChannels,
+        pagedTotal = lastKnownPagedTotal,
+        snapshotLoadedAt = state.snapshot.loadedAt,
+        channels = visibleEnrichedState.value.all,
+        excludedGroups = remember(hiddenGroupSet, restrictedGroupSet) { hiddenGroupSet + restrictedGroupSet },
+    )
+    val mergedCopyCount = mergedCopies.count
+    val memoryMergedCopyIds = mergedCopies.memoryIds
     var filteredChannelsCategoryKey by remember { mutableStateOf<String?>(null) }
     var filteredChannelsScopeKey by remember { mutableStateOf(categoryScope) }
     val recentsFilterKey = if (selectedCategoryId == "recent") recents.value else Unit
@@ -1146,6 +1163,9 @@ fun LiveTvScreen(
         lastKnownPagedTotal,
         lastKnownPlaylistGroupCounts,
         manualChannelOrder,
+        mergeSourceChannels,
+        mergedCopyCount,
+        memoryMergedCopyIds,
     ) {
         val tree = visibleEnrichedState.value.tree
         val categoryCount = when (selectedCategoryId) {
@@ -1153,9 +1173,9 @@ fun LiveTvScreen(
                 val provCount = if (selectedProviderId != "all") {
                     providerFilters.firstOrNull { it.id == selectedProviderId || it.id == selectedProviderId.removePrefix("source:") }?.count
                 } else null
-                provCount ?: lastKnownPagedTotal.takeIf { it > 0 }
+                provCount ?: ((lastKnownPagedTotal.takeIf { it > 0 }
                     ?: tree.countForCategory("all")
-                    ?: 0
+                    ?: 0) - mergedCopyCount).coerceAtLeast(0)
             }
             else -> tree.countForCategory(selectedCategoryId) ?: 0
         }
@@ -1166,11 +1186,17 @@ fun LiveTvScreen(
             return@LaunchedEffect
         }
         var result = withContext(Dispatchers.Default) {
-            visibleEnrichedState.value.index.channelsFor(
+            val channels = visibleEnrichedState.value.index.channelsFor(
                 categoryId = selectedCategoryId,
                 favorites = state.snapshot.favoriteChannels,
                 recents = recents.value,
             )
+            // Categories that span sources ("All", countries); a playlist's own group stays whole.
+            if (!selectedCategoryId.startsWith("grp:") && memoryMergedCopyIds.isNotEmpty()) {
+                channels.filterNot { it.id in memoryMergedCopyIds }
+            } else {
+                channels
+            }
         }
         val targetPageLimit = if (categoryCount > ChannelInitialLoadedRows && isTouchDevice) {
             maxOf(pagedLoadedLimit, 300)
@@ -1211,6 +1237,7 @@ fun LiveTvScreen(
                     recents = recents.value.toList().asReversed(),
                     excludedGroups = hiddenGroupSet + restrictedGroupSet,
                     providerId = selectedProviderId,
+                    hideMergedCopies = mergeSourceChannels,
                 )
             }
             if (directChannels.isNotEmpty()) {
@@ -1316,21 +1343,10 @@ fun LiveTvScreen(
         lastKnownPagedTotal,
         selectedProviderId,
         providerFilters,
+        mergedCopyCount,
     ) {
-        when {
-            selectedCategoryId == "fav" || selectedCategoryId == "recent" -> filteredChannels.size
-            selectedCategoryId == "all" -> {
-                val provCount = if (selectedProviderId != "all") {
-                    providerFilters.firstOrNull { it.id == selectedProviderId || it.id == selectedProviderId.removePrefix("source:") }?.count
-                } else null
-                provCount ?: lastKnownPagedTotal.takeIf { it > 0 }
-                    ?: visibleEnrichedState.value.tree.countForCategory("all")
-                    ?: filteredChannels.size
-            }
-            else -> visibleEnrichedState.value.tree.countForCategory(selectedCategoryId)
-                ?.takeIf { it > 0 }
-                ?: filteredChannels.size
-        }
+        liveSelectedCategoryTotalCount(visibleEnrichedState.value.tree, selectedCategoryId, filteredChannels.size,
+            lastKnownPagedTotal, selectedProviderId, providerFilters, mergedCopyCount)
     }
     val shouldWindowGuide = selectedCategoryTotalCount > CategoryFullGuideThreshold &&
         filteredChannels.size > CategoryFullGuideThreshold
@@ -1352,14 +1368,7 @@ fun LiveTvScreen(
     }
     val baseVisibleChannelsById = visibleEnrichedState.value.index.byId
     val visibleChannelsById = remember(baseVisibleChannelsById, filteredChannels) {
-        if (filteredChannels.all { it.id in baseVisibleChannelsById }) {
-            baseVisibleChannelsById
-        } else {
-            LinkedHashMap<String, EnrichedChannel>(baseVisibleChannelsById.size + filteredChannels.size).apply {
-                putAll(baseVisibleChannelsById)
-                filteredChannels.forEach { channel -> put(channel.id, channel) }
-            }
-        }
+        liveVisibleChannelsById(baseVisibleChannelsById, filteredChannels)
     }
     // Playing channel — default to the one we were navigated to, else the first
     // channel of the first non-empty category.
@@ -1401,6 +1410,10 @@ fun LiveTvScreen(
     var playingCatchupProgram by remember { mutableStateOf<IptvProgram?>(null) }
     var catchupPlaybackOffsetMs by remember { mutableLongStateOf(0L) }
     var catchupReloadSignal by remember { mutableIntStateOf(0) }
+    // Target of an in-stream catch-up seek into a later URL minute. Some timeshift servers
+    // answer byte-range seeks past the part they have generated with 404s or HTML pages,
+    // so when that seek fails or stalls we reopen the archive at the target minute instead.
+    var pendingCatchupSeekReopenMs by remember { mutableStateOf<Long?>(null) }
     val rememberedChannelByCategory = remember { mutableMapOf<String, String>() }
     val focusCommitScope = rememberCoroutineScope()
     val mobileScrollCommitJob = remember { arrayOf<Job?>(null) }
@@ -1589,18 +1602,7 @@ fun LiveTvScreen(
             .coerceIn(normalizedGuideStart, filteredChannels.size)
     }
     val guideChannels = remember(filteredChannels, shouldWindowGuide, normalizedGuideStart, normalizedGuideEnd) {
-        if (!shouldWindowGuide) {
-            filteredChannels
-        } else {
-            val total = filteredChannels.size
-            val start = normalizedGuideStart.coerceIn(0, total)
-            val end = normalizedGuideEnd.coerceIn(start, total)
-            if (start >= end) {
-                emptyList()
-            } else {
-                filteredChannels.subList(start, end).toList()
-            }
-        }
+        liveGuideWindow(filteredChannels, shouldWindowGuide, normalizedGuideStart, normalizedGuideEnd)
     }
     val guideChannelIds = remember(guideChannels) {
         guideChannels.asSequence()
@@ -1610,6 +1612,10 @@ fun LiveTvScreen(
     }
     val guideQueryIds = remember(guideChannelIds, playingChannelId) {
         guideChannelIds + listOfNotNull(playingChannelId)
+    }
+    // What the local guide index is asked for: a fixed channel reads its source's rows.
+    val guideSourceQueryIds = remember(guideQueryIds, guideFixes) {
+        if (guideFixes.sources.isEmpty()) guideQueryIds else guideFixes.guideIdsFor(guideQueryIds).toSet()
     }
     LaunchedEffect(selectedCategoryId, filteredChannels.size, guideChannels.size, selectedCategoryTotalCount) {
         if (filteredChannels.isNotEmpty()) {
@@ -1631,8 +1637,8 @@ fun LiveTvScreen(
     // The loaded window is much wider than the grid, so a 15-minute anchor is
     // enough while the lightweight clock tick still updates live progress.
     val guideQueryBucket = guideClockMillis / (15L * 60_000L)
-    LaunchedEffect(currentProfile?.id, guideQueryIds, guideQueryBucket) {
-        val ids = guideQueryIds
+    LaunchedEffect(currentProfile?.id, guideSourceQueryIds, guideQueryBucket) {
+        val ids = guideSourceQueryIds
         if (ids.isEmpty()) {
             return@LaunchedEffect
         }
@@ -1653,18 +1659,26 @@ fun LiveTvScreen(
         )
     }
     val indexedGuideLoadedIds = indexedGuideState.value.first
-    val indexedGuideNowNext = indexedGuideState.value.second
-    val effectiveGuideNowNext = remember(state.snapshot.nowNext, indexedGuideNowNext, guideQueryIds, guideClockMillis) {
+    val rawIndexedGuideNowNext = indexedGuideState.value.second
+    // Keyed by the channel that shows it, with the user's guide fixes applied.
+    val indexedGuideNowNext = remember(rawIndexedGuideNowNext, guideFixes) {
+        guideFixes.applyTo(rawIndexedGuideNowNext)
+    }
+    val effectiveGuideNowNext = remember(ByReference(state.snapshot.nowNext), indexedGuideNowNext, guideQueryIds, guideClockMillis, guideFixes) {
         HashMap(indexedGuideNowNext).apply {
             guideQueryIds.forEach { id ->
-                mergeGuideSlices(
-                    state.snapshot.nowNext[id],
+                val snapshotGuide = if (guideFixes.isEmpty) state.snapshot.nowNext[id]
+                    else guideFixes.resolve(id) { state.snapshot.nowNext[it] }
+                val merged = mergeGuideSlices(
+                    snapshotGuide,
                     indexedGuideNowNext[id],
                     guideClockMillis,
-                )?.let { put(id, it) }
+                )
+                if (merged != null) put(id, merged) else if (id in guideFixes.sources) remove(id)
             }
         }
     }
+    LiveTvPerfMarks(filteredChannels.size, effectiveGuideNowNext.isNotEmpty(), playingChannelId)
     val currentNowNext = remember(playingChannelId, playingCatchupProgram, effectiveGuideNowNext, guideClockMillis) {
         playingCatchupProgram?.let { IptvNowNext(now = it) }
             ?: effectiveGuideNowNext[playingChannelId]?.atTime(guideClockMillis)
@@ -1680,19 +1694,13 @@ fun LiveTvScreen(
             else effectiveGuideNowNext[channel.id]?.atTime(guideClockMillis)
         return channel to guide
     }
-    val actionGuideNowNext = remember(state.snapshot.nowNext, effectiveGuideNowNext) {
-        HashMap(state.snapshot.nowNext).apply { putAll(effectiveGuideNowNext) }
-    }
-    val guideIdentityKeysByChannelId = remember(enrichedState.value.all) {
-        enrichedState.value.all.associate { channel ->
-            channel.id to guideIdentityKeys(
-                channel.source.epgId,
-                channel.source.tvgName,
-                channel.source.rawTitle,
-                channel.name,
-            )
+    val actionGuideNowNext = remember(ByReference(state.snapshot.nowNext), effectiveGuideNowNext, guideFixes) {
+        HashMap(state.snapshot.nowNext).apply {
+            guideFixes.sources.keys.forEach(::remove)
+            putAll(effectiveGuideNowNext)
         }
     }
+    val guideIdentityKeysByChannelId = remember(enrichedState.value.all) { liveGuideIdentityKeys(enrichedState.value.all) }
     val currentActionGuideNowNext by rememberUpdatedState(actionGuideNowNext)
     val currentGuideIdentityKeysByChannelId by rememberUpdatedState(guideIdentityKeysByChannelId)
     fun currentProgramForAction(channel: EnrichedChannel): IptvProgram? = guideProgramForAction(
@@ -1722,84 +1730,8 @@ fun LiveTvScreen(
         favSet,
         filteredChannels,
     ) {
-        val maxPrefetch = if (selectedCategoryId == "all") 96 else 180
-        val visibleFirstRows = if (selectedCategoryId == "all") GuideVisibleFirstRowsAllChannels else GuideVisibleFirstRows
-        val selectedSeedChannelId = epgAnchorChannelId ?: selectedDisplayChannelId ?: focusedChannelId ?: playingChannelId
-        val anchorAbsoluteIndex = selectedSeedChannelId?.let(filteredChannelIndexById::get)
-            ?: normalizedGuideStart
-        val anchorWindowIndex = if (!shouldWindowGuide) {
-            anchorAbsoluteIndex.takeIf { it in guideChannels.indices } ?: 0
-        } else {
-            (anchorAbsoluteIndex - normalizedGuideStart)
-                .takeIf { it in guideChannels.indices }
-                ?: 0
-        }
-        buildList<String> {
-            fun addChannel(channel: EnrichedChannel?) {
-                val id = channel?.id ?: return
-                if (!contains(id)) add(id)
-            }
-            fun addGuideFirst(index: Int) {
-                val channel = guideChannels.getOrNull(index) ?: return
-                if (channel.hasGuideIdentity()) addChannel(channel)
-            }
-
-            // Favorites are the user's explicit fast-start set. They should get
-            // guide priority even when the current category is "All" or a large
-            // provider group where favorites were prepended into the first window.
-            filteredChannels
-                .asSequence()
-                .filter { it.id in favSet }
-                .filter { it.id in visibleChannelsById }
-                .take(24)
-                .forEach(::addChannel)
-
-            // First paint must target the selected/focused row plus the rows visible
-            // below it. These may lack tvg-id but still have an Xtream stream
-            // id that can return direct short/full EPG data.
-            addChannel(selectedSeedChannelId?.let(visibleChannelsById::get))
-            addChannel(guideChannels.getOrNull(anchorWindowIndex))
-            var nearIndex = anchorWindowIndex + 1
-            var nearCount = 0
-            while (nearIndex < guideChannels.size && nearCount < visibleFirstRows && size < maxPrefetch) {
-                addChannel(guideChannels[nearIndex])
-                nearIndex++
-                nearCount++
-            }
-            var nearBackIndex = anchorWindowIndex - 1
-            var nearBackCount = 0
-            while (nearBackIndex >= 0 && nearBackCount < 8 && size < maxPrefetch) {
-                addChannel(guideChannels[nearBackIndex])
-                nearBackIndex--
-                nearBackCount++
-            }
-
-            var index = anchorWindowIndex + 1
-            while (index < guideChannels.size && size < maxPrefetch) {
-                addGuideFirst(index)
-                index++
-            }
-            var backIndex = anchorWindowIndex - 1
-            var backCount = 0
-            while (backIndex >= 0 && backCount < 24 && size < maxPrefetch) {
-                addGuideFirst(backIndex)
-                backIndex--
-                backCount++
-            }
-            index = 0
-            while (index < guideChannels.size && size < maxPrefetch) {
-                addGuideFirst(index)
-                index++
-            }
-            index = 0
-            while (index < guideChannels.size && size < maxPrefetch) {
-                val channel = guideChannels[index]
-                if (!channel.hasGuideIdentity()) {
-                    addChannel(channel)
-                }
-                index++
-            }
-        }
+        liveEpgPrefetchIds(guideChannels, selectedCategoryId, epgAnchorChannelId, selectedDisplayChannelId, playingChannelId,
+            focusedChannelId, favSet, filteredChannels, filteredChannelIndexById, visibleChannelsById, normalizedGuideStart, shouldWindowGuide)
     }
     val isLargePagedGuide = lastKnownPagedTotal > LiveTvGuideSources.LARGE_LIST_CHANNEL_COUNT || state.snapshot.channels.size > LiveTvGuideSources.LARGE_LIST_CHANNEL_COUNT
     val indexedVisibleGuideReady = remember(isLargePagedGuide, indexedGuideLoadedIds, guideChannelIds) {
@@ -1814,7 +1746,7 @@ fun LiveTvScreen(
             // fallback work; previously three startup effects queried and merged
             // the same rows concurrently, causing wide recompositions and GC.
             if (!indexedVisibleGuideReady) return@LaunchedEffect
-            val missingIds = epgPrefetchIds.filterNot { effectiveGuideNowNext[it].hasGuideData() }
+            val missingIds = guideFixes.guideIdsFor(epgPrefetchIds.filterNot { effectiveGuideNowNext[it].hasGuideData() })
             if (missingIds.isEmpty()) return@LaunchedEffect
             val selectedId = epgAnchorChannelId
                 ?: selectedDisplayChannelId
@@ -1839,12 +1771,14 @@ fun LiveTvScreen(
         if (state.iptvPreferencesLoaded && state.tvSessionLoaded && startupChannelApplied) {
             if (!indexedVisibleGuideReady) return@LaunchedEffect
             if (effectiveGuideNowNext[selectedId].hasGuideData()) return@LaunchedEffect
+            // A channel set to "no guide" has nothing to fetch; a fixed one fetches its source.
+            val guideId = guideFixes.guideChannelOf(selectedId) ?: return@LaunchedEffect
             System.err.println("[EPG-Current] ids=${ids.take(4)} selected=$selectedId")
             delay(400L)
-            viewModel.refreshCurrentChannelEpg(selectedId, forceNetworkForLargeList = true)
+            viewModel.refreshCurrentChannelEpg(guideId, forceNetworkForLargeList = true)
             viewModel.prefetchVisibleCategoryEpg(
-                channelIds = ids,
-                selectedChannelId = selectedId,
+                channelIds = guideFixes.guideIdsFor(ids),
+                selectedChannelId = guideId,
                 eagerLimit = 1,
                 backgroundLimit = 1,
             )
@@ -1944,7 +1878,19 @@ fun LiveTvScreen(
     }
 
     var categoryDrawerOpen by rememberSaveable { mutableStateOf(true) }
-    var sportsSelected by rememberSaveable(currentProfile?.id) { mutableStateOf(false) }
+    var sportsSelected by rememberSaveable(currentProfile?.id) {
+        // Live TV always opens on the channel guide (Favorites first); Sports is one tap away.
+        mutableStateOf(false)
+    }
+    val latestSportsSelected by rememberUpdatedState(sportsSelected)
+    // Background sports enrichment waits until the guide and player have settled, or
+    // until Sports is opened, whichever comes first (see LiveSportsWorkPolicy).
+    suspend fun awaitSportsWorkSlot() {
+        if (latestSportsSelected) return
+        kotlinx.coroutines.withTimeoutOrNull(LiveSportsWorkPolicy.BACKGROUND_SETTLE_MS) {
+            snapshotFlow { latestSportsSelected }.first { it }
+        }
+    }
     LaunchedEffect(sportsAddonInstallations, state.isConfigured) {
         if (!state.isConfigured && sportsAddonInstallations.isNotEmpty()) {
             sportsSelected = true
@@ -1963,75 +1909,130 @@ fun LiveTvScreen(
     }
     val sportsScheduleKey = SportsScheduleKey(currentProfile?.id, selectedProviderId, state.snapshot.loadedAt.toEpochMilli(),
         hiddenGroupSet + restrictedGroupSet, state.epgBackfillInProgress, guideClockMillis / 600_000L,
-        state.snapshot.nowNext.size / 64)
+        sportsGuideSizeBucket(state.snapshot.nowNext.size))
     var sportsFocusSignal by remember { mutableIntStateOf(0) }
     val sportsClockFormat by remember(currentProfile?.id) { viewModel.sportsClockFormat(currentProfile?.id) }.collectAsStateWithLifecycle(initialValue = "24h")
     val guideRowCount by remember(currentProfile?.id) { viewModel.guideRowCount(currentProfile?.id) }.collectAsStateWithLifecycle(initialValue = null)
-    var sportsEvents by remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet) {
-        mutableStateOf(viewModel.cachedSportsSchedule?.takeIf { it.key == sportsScheduleKey }?.events.orEmpty())
+    val sportsScope = remember(currentProfile?.id, selectedProviderId, state.snapshot.loadedAt, hiddenGroupSet, restrictedGroupSet) { Any() }
+    // Programme titles classify the same way in every scan of a playlist.
+    val sportsProgrammeResolver = remember(selectedProviderId, hiddenGroupSet, restrictedGroupSet) { SportsProgrammeResolver() }
+    var sportsScan by remember(sportsScope) {
+        mutableStateOf(viewModel.cachedSportsSchedule?.takeIf { it.request.key.sameCatalogueScope(sportsScheduleKey) })
     }
+    val sportsEvents = sportsScan?.events.orEmpty()
     var sportsLoading by remember { mutableStateOf(false) }
     var sportsMetadataLoading by remember { mutableStateOf(false) }
     var sportsBroadcastLoading by remember { mutableStateOf(false) }
     var sportsCatalogueLoading by remember { mutableStateOf(false) }
     var sportsError by remember { mutableStateOf(false) }
     var sportsRefresh by remember { mutableIntStateOf(0) }
-    var addonEvents by remember(currentProfile?.id, sportsAddonInstallations) { mutableStateOf(emptyList<com.arflix.tv.data.model.SportsAddonEvent>()) }
+    var sportsRetryOnOpen by remember(sportsScope) { mutableIntStateOf(0) }
+    // A new visit from the top bar restores this screen's saved state; open on the guide
+    // (Favorites first) instead of wherever the last visit ended, e.g. Sports.
+    LaunchedEffect(Unit) {
+        val fresh = LiveTvStartup.consumeFreshVisit()
+        if (fresh && startupCategoryApplied && initialChannelId.isNullOrBlank() && initialStreamUrl.isNullOrBlank()) {
+            sportsSelected = false
+            if (favSet.isNotEmpty()) selectedCategoryId = "fav"
+            currentMode = LiveTvStartup.initialMode(isTouchDevice, null, null)
+        }
+    }
+    LaunchedEffect(sportsSelected) {
+        if (sportsSelected && sportsError && !sportsLoading) sportsRetryOnOpen++
+        if (sportsSelected && isTouchDevice) currentMode = LiveTvStartup.LiveTvMode.Guide
+    }
+    // Keyed by which add-ons (and versions) are installed, not by the list instance: the
+    // add-on list is re-emitted when manifests refresh, and that must not restart loading.
+    val sportsAddonKey = remember(sportsAddonInstallations) {
+        sportsAddonInstallations.map { "${com.arflix.tv.data.model.sportsAddonInstallation(it)}|${it.version}" }.toSet()
+    }
+    val latestSportsAddonInstallations by rememberUpdatedState(sportsAddonInstallations)
+    var addonEvents by remember(currentProfile?.id, sportsAddonKey) { mutableStateOf(emptyList<com.arflix.tv.data.model.SportsAddonEvent>()) }
     var addonLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(currentProfile?.id, sportsAddonInstallations, sportsRefresh) {
-        while (sportsAddonInstallations.isNotEmpty()) {
+    var addonReady by remember(currentProfile?.id, sportsAddonKey, sportsRefresh) { mutableStateOf(false) }
+    LaunchedEffect(currentProfile?.id, sportsAddonKey, sportsRefresh) {
+        if (latestSportsAddonInstallations.isEmpty()) return@LaunchedEffect
+        val installations = latestSportsAddonInstallations.map { com.arflix.tv.data.model.sportsAddonInstallation(it) }.toSet()
+        // The schedule from the last run shows at once; the network refresh replaces it.
+        var fromDisk = false
+        if (addonEvents.isEmpty()) {
+            val restored = viewModel.restoreSportsAddonEvents(installations)
+            if (restored.isNotEmpty() && addonEvents.isEmpty()) { addonEvents = restored; fromDisk = true }
+        }
+        while (true) {
             addonLoading = true
             try {
-                val refreshing = addonEvents.isNotEmpty()
-                val refreshed = viewModel.sportsAddons.load(sportsAddonInstallations) {
-                    if (!refreshing) addonEvents = it
+                // A copy from disk may hold only games that already started (no longer
+                // marked live), so it is replaced page by page like a first load.
+                val previous = addonEvents
+                val refreshing = previous.isNotEmpty() && !fromDisk
+                // Partial pages are laid over the disk copy instead of replacing it, so the
+                // games (and the live count) do not drop and come back while pages arrive.
+                val diskBase = if (fromDisk) previous else emptyList()
+                fromDisk = false
+                // An empty partial result (offline, first pages failing) never replaces
+                // what is on screen.
+                val refreshed = viewModel.sportsAddons.load(latestSportsAddonInstallations) {
+                    if (!refreshing && it.isNotEmpty()) addonEvents =
+                        if (diskBase.isEmpty()) it else (diskBase.associateBy { event -> event.key } + it.associateBy { event -> event.key }).values.toList()
                 }
-                addonEvents = refreshed
+                // A load that failed outright (slow network, timeouts) keeps what is on
+                // screen, and a much smaller result is not written over the disk copy.
+                val next = if (refreshed.isNotEmpty() || previous.isEmpty()) refreshed else previous
+                // An unchanged refresh keeps the same list, so the sports keys stay cheap to compare.
+                addonEvents = withContext(LiveSportsWorkPolicy.dispatcher) { next.reuseIfEqual(previous) }
+                addonReady = true
+                if (refreshed.isNotEmpty() && refreshed.size * 2 >= previous.size) viewModel.saveSportsAddonEvents(installations, refreshed)
             } finally { addonLoading = false }
             delay(120_000)
         }
     }
-    var completedSportsScan by remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet) {
-        mutableStateOf<List<Any>?>(null)
-    }
     var sportsArtwork by remember(currentProfile?.id) { mutableStateOf(emptyList<com.arflix.tv.data.model.SportsEventArtwork>()) }
-    LaunchedEffect(currentProfile?.id, state.snapshot.loadedAt, sportsRefresh) {
-        if (state.snapshot.loadedAt.toEpochMilli() > 0L) {
+    val metadataRequest = remember(currentProfile?.id, state.snapshot.loadedAt, sportsRefresh, sportsAddonInstallations.isNotEmpty()) { Any() }
+    var completedMetadataRequest by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(metadataRequest) {
+        awaitSportsWorkSlot()
+        // Fixtures (banners, badges, scores) do not depend on a playlist; sports add-ons
+        // without one need them too.
+        if (state.snapshot.loadedAt.toEpochMilli() > 0L || sportsAddonInstallations.isNotEmpty()) {
             sportsMetadataLoading = true
             try {
-            var metadata = viewModel.cachedSportsMetadata()
-            val addonArtwork = emptyList<com.arflix.tv.data.model.SportsEventArtwork>()
-            sportsArtwork = metadata + addonArtwork
-            kotlinx.coroutines.coroutineScope {
-                launch { metadata = viewModel.loadSportsMetadata(); sportsArtwork = metadata + addonArtwork }
-            }
+                val cached = viewModel.cachedSportsMetadata()
+                if (cached.isNotEmpty()) sportsArtwork = cached
+                val previousArtwork = sportsArtwork
+                val loadedArtwork = viewModel.loadSportsMetadata()
+                sportsArtwork = withContext(LiveSportsWorkPolicy.dispatcher) { loadedArtwork.reuseIfEqual(previousArtwork) }
+                completedMetadataRequest = metadataRequest
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (_: Exception) { }
             finally { sportsMetadataLoading = false }
         }
     }
-    var broadcastCandidates by remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet) { mutableStateOf(emptyList<IptvChannel>()) }
-    val broadcasterIndexKey = remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet, state.snapshot.loadedAt) {
-        SportsBroadcasterIndexKey(currentProfile?.id, selectedProviderId, state.snapshot.loadedAt.toEpochMilli(), hiddenGroupSet + restrictedGroupSet)
+    var broadcastCandidates by remember(sportsScope) { mutableStateOf(emptyList<IptvChannel>()) }
+    val broadcasterIndexKey = remember(sportsScope) {
+        SportsBroadcasterIndexKey(currentProfile?.id, selectedProviderId.removePrefix("source:"), state.snapshot.loadedAt.toEpochMilli(), hiddenGroupSet + restrictedGroupSet)
     }
-    var broadcasterKeys by remember { mutableStateOf(emptySet<String>()) }
-    LaunchedEffect(sportsArtwork) {
-        broadcasterKeys = withContext(Dispatchers.Default) {
-            sportsArtwork.asSequence().flatMap { it.fixture?.broadcasters.orEmpty().asSequence() }
-                .distinctBy { it.name to it.country }.flatMap { sportsBroadcasterKeys(it.name, it.country).asSequence() }.toSet()
-        }
-    }
-    LaunchedEffect(broadcasterKeys, currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet, state.snapshot.loadedAt) {
-        if (broadcasterKeys.isEmpty()) { broadcastCandidates = emptyList(); return@LaunchedEffect }
+    val broadcastRequest = remember(sportsScope, sportsArtwork) { Any() }
+    var completedBroadcastRequest by remember(sportsScope) { mutableStateOf<Any?>(null) }
+    LaunchedEffect(broadcastRequest) {
+        awaitSportsWorkSlot()
         sportsBroadcastLoading = true
         val matchingStarted = android.os.SystemClock.elapsedRealtime()
         try {
-            val index = viewModel.sportsBroadcasterIndex(broadcasterIndexKey)
-            broadcastCandidates = withContext(Dispatchers.IO) {
-                val ids = index.matchingIds(broadcasterKeys)
-                ids.chunked(128).flatMap { viewModel.iptvRepository.pagedChannelsByIds(it) }
-                    .filter { !it.enrichForFastStartup(0).isAdult }
+            val broadcasterKeys = withContext(LiveSportsWorkPolicy.dispatcher) {
+                sportsArtwork.asSequence().flatMap { it.fixture?.broadcasters.orEmpty().asSequence() }
+                    .distinctBy { it.name to it.country }.flatMap { sportsBroadcasterKeys(it.name, it.country).asSequence() }.toSet()
             }
+            val previousCandidates = broadcastCandidates
+            broadcastCandidates = if (broadcasterKeys.isEmpty()) emptyList() else {
+                val index = viewModel.sportsBroadcasterIndex(broadcasterIndexKey)
+                withContext(Dispatchers.IO) {
+                    val ids = index.matchingIds(broadcasterKeys)
+                    viewModel.iptvRepository.pagedChannelsByIds(ids).filter { !it.enrichForFastStartup(0).isAdult }
+                        .reuseIfEqual(previousCandidates)
+                }
+            }
+            completedBroadcastRequest = broadcastRequest
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { }
         finally {
@@ -2039,21 +2040,53 @@ fun LiveTvScreen(
             System.err.println("[Sports-Broadcasters] channels=${broadcastCandidates.size} elapsed=${android.os.SystemClock.elapsedRealtime() - matchingStarted}ms")
         }
     }
-    var illustratedSportsEvents by remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet) { mutableStateOf(emptyList<SportsGuideEvent>()) }
-    var restoredSportsCatalogue by remember(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet, state.snapshot.loadedAt) { mutableStateOf(emptyList<SportsGuideEvent>()) }
-    LaunchedEffect(currentProfile?.id, selectedProviderId, hiddenGroupSet, restrictedGroupSet, state.snapshot.loadedAt) {
+    var lastCompleteSportsCatalogue by remember(sportsScope) {
+        mutableStateOf(viewModel.cachedSportsCatalogue?.takeIf { it.key.sameCatalogueScope(sportsScheduleKey) })
+    }
+    LaunchedEffect(sportsScope) {
         if (state.snapshot.loadedAt.toEpochMilli() > 0L) {
-            val started = android.os.SystemClock.elapsedRealtime()
-            restoredSportsCatalogue = viewModel.restoreSportsCatalogue(sportsScheduleKey)
-            System.err.println("[Sports-Restore] events=${restoredSportsCatalogue.size} elapsed=${android.os.SystemClock.elapsedRealtime() - started}ms")
+            if (lastCompleteSportsCatalogue == null) {
+                val restored = viewModel.restoreSportsCatalogue(sportsScheduleKey)
+                if (lastCompleteSportsCatalogue == null && restored.isNotEmpty()) {
+                    lastCompleteSportsCatalogue = SportsScheduleSnapshot(sportsScheduleKey, restored)
+                }
+            }
         }
     }
-    LaunchedEffect(sportsEvents, sportsArtwork, broadcastCandidates, addonEvents) {
+    // Add-on pagination does not invalidate the expensive IPTV/fixture join.
+    val fixtureArtwork = sportsArtwork
+    val fixtureChannels = broadcastCandidates
+    val fixtureRequest = remember(sportsScope, sportsEvents, fixtureArtwork, fixtureChannels, sportsScheduleKey.window) { Any() }
+    var fixtureResult by remember(sportsScope) { mutableStateOf<Pair<Any, List<SportsGuideEvent>>?>(null) }
+    var fixtureLoading by remember(sportsScope) { mutableStateOf(false) }
+    LaunchedEffect(fixtureRequest) {
+        awaitSportsWorkSlot()
+        fixtureLoading = true
+        try {
+            val previousCatalogue = fixtureResult?.second
+            val catalogue = withContext(LiveSportsWorkPolicy.dispatcher) {
+                buildSportsCatalogue(sportsEvents, fixtureArtwork, fixtureChannels, guideClockMillis)
+                    .reuseIfEqual(previousCatalogue)
+            }
+            fixtureResult = fixtureRequest to catalogue
+        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+        catch (_: Exception) { }
+        finally { fixtureLoading = false }
+    }
+    val baseForDecoration = fixtureResult?.second ?: sportsEvents
+    val addonSnapshot = addonEvents
+    val decoratedRequest = remember(sportsScope, fixtureResult?.first, baseForDecoration, addonSnapshot, fixtureArtwork) { Any() }
+    var decoratedResult by remember(sportsScope) { mutableStateOf<Pair<Any, List<SportsGuideEvent>>?>(null) }
+    LaunchedEffect(decoratedRequest) {
+        awaitSportsWorkSlot()
         sportsCatalogueLoading = true
-        try { illustratedSportsEvents = withContext(Dispatchers.Default) {
-            attachSportsAddonSources(buildSportsCatalogue(sportsEvents, sportsArtwork, broadcastCandidates, guideClockMillis), addonEvents, guideClockMillis, sportsArtwork)
-        }
-        System.err.println("[Sports-Catalogue] guide=${sportsEvents.size} metadata=${sportsArtwork.size} broadcasters=${broadcastCandidates.size} available=${illustratedSportsEvents.count { it.hasChannels(guideClockMillis) }} illustrated=${illustratedSportsEvents.count { it.hasChannels(guideClockMillis) && it.hasEventArtwork }}")
+        try {
+            val previousDecorated = decoratedResult?.second
+            val decorated = withContext(LiveSportsWorkPolicy.dispatcher) {
+                attachSportsAddonSources(baseForDecoration, addonSnapshot, guideClockMillis, fixtureArtwork)
+                    .reuseIfEqual(previousDecorated)
+            }
+            decoratedResult = decoratedRequest to decorated
         } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
         catch (_: Exception) { }
         finally { sportsCatalogueLoading = false }
@@ -2067,158 +2100,275 @@ fun LiveTvScreen(
             quickGuideRows[category.id]?.let { category.copy(count = it.size) } ?: category
         })
     }
-    val sportsGuideCoverageBucket = state.snapshot.nowNext.size / 64
-    LaunchedEffect(currentProfile?.id, selectedProviderId, hiddenGroupSet,
-        restrictedGroupSet, state.snapshot.loadedAt, state.epgBackfillInProgress, sportsRefresh,
-        sportsGuideCoverageBucket, guideClockMillis / 600_000L, sportsSelected) {
+    val sportsScanRequest = remember(sportsScheduleKey, ByReference(state.snapshot.nowNext), sportsRefresh, sportsRetryOnOpen) {
+        SportsScanRequest(sportsScheduleKey, state.snapshot.nowNext, sportsRefresh, sportsRetryOnOpen)
+    }
+    val latestSportsScanRequest by rememberUpdatedState(sportsScanRequest)
+    val latestSportsScanClock by rememberUpdatedState(guideClockMillis)
+    val latestSportsDisplayChannels by rememberUpdatedState(allDisplayChannels)
+    val latestSportsProviderMatcher by rememberUpdatedState(providerMatcher(selectedProviderId, state.config))
+    val latestSportsChannelCount by rememberUpdatedState(maxOf(state.snapshot.totalChannelCount, state.snapshot.channels.size))
+    LaunchedEffect(sportsScope) {
         if (state.snapshot.loadedAt.toEpochMilli() <= 0L) return@LaunchedEffect
-        val scanVersion = listOf(state.snapshot.loadedAt, state.epgBackfillInProgress, sportsRefresh,
-            sportsGuideCoverageBucket, guideClockMillis / 600_000L)
-        if (completedSportsScan == scanVersion && (!sportsSelected || sportsEvents.isNotEmpty())) return@LaunchedEffect
-        viewModel.cachedSportsSchedule?.takeIf { it.key == sportsScheduleKey && sportsRefresh == 0 }?.let {
-            sportsEvents = it.events
-            completedSportsScan = scanVersion
-            return@LaunchedEffect
-        }
-        sportsLoading = true
-        sportsError = false
-        try {
-            val result = withContext(Dispatchers.IO) {
-                val startedAt = android.os.SystemClock.elapsedRealtime()
-                val context = kotlinx.coroutines.currentCoroutineContext()
-                val candidateIds = linkedSetOf<String>()
-                val generalIds = linkedSetOf<String>()
-                var indexedIds = emptySet<String>()
-                var guideReady = false
-                // The large-list guide is imported asynchronously. Give the index a
-                // short window to become readable instead of treating its first empty
-                // read as a definitive "no sports" result.
-                for (attempt in 0 until 4) {
-                    indexedIds = viewModel.iptvRepository.cachedGuideChannelIds(
-                        guideClockMillis,
-                        guideClockMillis + 48 * 60 * 60_000L,
-                    )
-                    val inMemoryGuideCount = state.snapshot.nowNext.count { (_, guide) ->
-                        guide.now != null || guide.next != null || guide.later != null || guide.upcoming.isNotEmpty()
+        var lastSportsScanAt = 0L
+        // Opening Sports or receiving another guide page must not restart a full scan.
+        // Drain the newest request once the current pass has published its results.
+        // While Sports is off screen, wait until zapping/opening has settled (see
+        // LiveSportsWorkPolicy); opening Sports releases the newest request at once.
+        snapshotFlow { latestSportsScanRequest to latestSportsSelected }
+            .debounce { (_, onScreen) -> LiveSportsWorkPolicy.rescanSettleMs(onScreen, sportsScan != null) }
+            .map { it.first }
+            .conflate().collect { incoming ->
+            var request = incoming
+            // A full scan of a big guide takes one to two minutes of CPU. Once a schedule
+            // is showing, the next scan of the same catalogue waits a few minutes, and then
+            // takes the newest request; a manual refresh or retry goes at once.
+            val shown = sportsScan
+            if (shown != null && shown.events.isNotEmpty() && shown.request.refresh == request.refresh &&
+                shown.request.retryOnOpen == request.retryOnOpen && shown.request.key.sameCatalogueScope(request.key)) {
+                val wait = lastSportsScanAt + SportsRescanGapMs - android.os.SystemClock.elapsedRealtime()
+                if (wait > 0) {
+                    kotlinx.coroutines.delay(wait)
+                    request = latestSportsScanRequest
+                }
+            }
+            if (sportsScan?.request == request) return@collect
+            val scanNow = latestSportsScanClock
+            val scanChannels = latestSportsDisplayChannels
+            val providerMatches = latestSportsProviderMatcher
+            val guide = request.guide
+            val largePlaylist = latestSportsChannelCount > LiveTvGuideSources.LARGE_LIST_CHANNEL_COUNT
+            sportsLoading = true
+            sportsError = false
+            try {
+                // Off screen this SQLite pass over the 48-hour guide runs on a low-priority
+                // thread: on the IO pool it kept normal-priority threads busy for minutes on
+                // 50k-channel playlists, starving the guide and the player on TV boxes.
+                val result = withContext(LiveSportsWorkPolicy.guideScanDispatcher(latestSportsSelected)) {
+                    val startedAt = android.os.SystemClock.elapsedRealtime()
+                    val context = kotlinx.coroutines.currentCoroutineContext()
+                    val candidateIds = linkedSetOf<String>()
+                    val generalIds = linkedSetOf<String>()
+                    var indexedIds = emptySet<String>()
+                    var guideReady = false
+                    val hasInMemoryGuide = guide.values.any { it.now != null || it.next != null || it.later != null || it.upcoming.isNotEmpty() }
+                    // The large-list guide is imported asynchronously. Give the index a
+                    // short window to become readable instead of treating its first empty
+                    // read as a definitive "no sports" result.
+                    for (attempt in 0 until 4) {
+                        indexedIds = viewModel.iptvRepository.cachedGuideChannelIds(
+                            scanNow,
+                            scanNow + 48 * 60 * 60_000L,
+                        )
+                        if (!shouldWaitForSportsGuide(
+                                indexedGuideChannelCount = indexedIds.size,
+                                inMemoryGuideChannelCount = if (hasInMemoryGuide) 1 else 0,
+                                largePlaylist = largePlaylist,
+                            )) {
+                            guideReady = true
+                            break
+                        }
+                        if (attempt < 3) kotlinx.coroutines.delay(500L)
                     }
-                    if (!shouldWaitForSportsGuide(
-                            indexedGuideChannelCount = indexedIds.size,
-                            inMemoryGuideChannelCount = inMemoryGuideCount,
-                            largePlaylist = state.snapshot.channels.size > LiveTvGuideSources.LARGE_LIST_CHANNEL_COUNT,
-                        )) {
-                        guideReady = true
-                        break
+                    if (!guideReady) {
+                        System.err.println("[Sports-Scan] waiting for guide index; no empty schedule cached")
+                        return@withContext null
                     }
-                    if (attempt < 3) kotlinx.coroutines.delay(500L)
-                }
-                if (!guideReady) {
-                    System.err.println("[Sports-Scan] waiting for guide index; no empty schedule cached")
-                    return@withContext null
-                }
-                val groupSports = hashMapOf<String, GuideSport?>()
-                val fallbacks = hashMapOf<String, GuideSport?>()
-                val excluded = hiddenGroupSet + restrictedGroupSet
-                val targetProviderId = selectedProviderId.removePrefix("source:").takeUnless { it == "all" }
-                viewModel.iptvRepository.visitStoredChannelLabels(targetProviderId) { id, name, group ->
-                    context.ensureActive()
-                    val key = PlaylistGroupKey.build(channelPlaylistId(id), group.trim())
-                    if (key !in excluded && group !in excluded && (id in indexedIds || id in state.snapshot.nowNext)) {
-                        if (!groupSports.containsKey(group)) groupSports[group] = sportsChannelSport(group)
-                        val sport = groupSports[group] ?: sportsChannelSport(name)
-                        fallbacks[id] = sport
-                        if (sport != null) candidateIds.add(id)
-                        else if (id in indexedIds) generalIds.add(id)
-                    }
-                }
-                // Include national/general channels whose visible schedule identifies sport.
-                // A channel without an indexed or in-memory guide slice cannot produce
-                // a sports event in this scan, so adding it here only creates an empty
-                // database pass. This is especially expensive for 50k+ playlists.
-                allDisplayChannels.filter {
-                    !it.isAdult &&
-                        !isHiddenPlaylistGroup(it, hiddenGroupSet) &&
-                        !isRestrictedPlaylistGroup(it, restrictedGroupSet) &&
-                        (it.id in indexedIds || it.id in state.snapshot.nowNext)
-                }
-                    .forEach { candidateIds.add(it.id) }
-                candidateIds.addAll(generalIds)
-                val events = SportsEventIndex()
-                val programmeResolver = SportsProgrammeResolver()
-                for (ids in candidateIds.toList().chunked(SportsGuideScanBatchSize)) {
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    val indexedIdsInBatch = hashSetOf<String>()
-                    val matches = hashMapOf<String, MutableList<Pair<IptvProgram, SportsProgrammeResolver.Metadata>>>()
-                    val channelOnlyMatches = hashMapOf<String, MutableList<Pair<IptvProgram, GuideSport>>>()
-                    // Classify first; deserialize full channel records only for actual events.
-                    viewModel.iptvRepository.visitCachedGuideWindow(ids.toSet(),
-                        guideClockMillis, guideClockMillis + 48 * 60 * 60_000L) { id, programme ->
+                    val groupSports = hashMapOf<String, GuideSport?>()
+                    val fallbacks = hashMapOf<String, GuideSport?>()
+                    val excluded = hiddenGroupSet + restrictedGroupSet
+                    val targetProviderId = selectedProviderId.removePrefix("source:").takeUnless { it == "all" }
+                    viewModel.iptvRepository.visitStoredChannelLabels(targetProviderId) { id, name, group ->
                         context.ensureActive()
-                        indexedIdsInBatch.add(id)
-                        val meta = programmeResolver.resolve(programme, fallbacks[id])
-                        if (meta != null) matches.getOrPut(id) { arrayListOf() }.add(programme to meta)
-                        else if (allowsChannelOnlyFallback(programme, fallbacks[id]) && programme.isLive(guideClockMillis) &&
-                            !nonEvent.containsMatchIn(programme.title)) {
-                            // Cached EPG rows use the fast classification path above. Keep
-                            // live sports channels visible there as well, even when the
-                            // provider's group is a specific sport such as Football.
-                            channelOnlyMatches.getOrPut(id) { arrayListOf() }
-                                .add(programme to (fallbacks[id] ?: GuideSport.OTHER))
+                        val key = PlaylistGroupKey.build(channelPlaylistId(id), group.trim())
+                        if (key !in excluded && group !in excluded && (id in indexedIds || id in guide)) {
+                            if (!groupSports.containsKey(group)) groupSports[group] = sportsChannelSport(group)
+                            val sport = groupSports[group] ?: sportsChannelSport(name)
+                            fallbacks[id] = sport
+                            if (sport != null) candidateIds.add(id)
+                            else generalIds.add(id)
                         }
                     }
-                    val uncachedIds = ids.filter { it !in indexedIdsInBatch && it in state.snapshot.nowNext }
-                    val batch = viewModel.iptvRepository.pagedChannelsByIds(matches.keys + channelOnlyMatches.keys + uncachedIds)
-                        .filter { !it.enrichForFastStartup(0).isAdult }
-                    batch.forEach { channel -> matches[channel.id].orEmpty().forEach { (programme, meta) ->
-                        events.add(meta.sport, meta.identity, programme, channel, meta.competition)
-                    } }
-                    batch.forEach { channel -> channelOnlyMatches[channel.id].orEmpty().forEach { (programme, sport) ->
-                        events.addChannelOnly(sport, programme, channel)
-                    } }
-                    val uncached = batch.filter { it.id !in indexedIdsInBatch }
-                    accumulateSportsGuideEvents(uncached, state.snapshot.nowNext, guideClockMillis, events, resolver = programmeResolver)
+                    // Include national/general channels whose visible schedule identifies sport.
+                    // A channel without an indexed or in-memory guide slice cannot produce
+                    // a sports event in this scan, so adding it here only creates an empty
+                    // database pass. This is especially expensive for 50k+ playlists.
+                    scanChannels.filter {
+                        !it.isAdult && providerMatches(it) &&
+                            !isHiddenPlaylistGroup(it, hiddenGroupSet) &&
+                            !isRestrictedPlaylistGroup(it, restrictedGroupSet) &&
+                            (it.id in indexedIds || it.id in guide)
+                    }
+                        .forEach { candidateIds.add(it.id) }
+                    candidateIds.addAll(generalIds)
+                    val events = SportsEventIndex()
+                    // Kept across scans: a rescan then classifies only titles it hasn't seen.
+                    val programmeResolver = sportsProgrammeResolver
+                    for (ids in candidateIds.toList().chunked(SportsGuideScanBatchSize)) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val indexedStarts = hashMapOf<String, MutableSet<Long>>()
+                        val memoryStarts = ids.mapNotNull { id ->
+                            guide[id]?.let { id to sportsUpcomingProgrammes(it).mapTo(HashSet()) { programme -> programme.startUtcMillis } }
+                        }.toMap()
+                        val matches = hashMapOf<String, MutableList<Pair<IptvProgram, SportsProgrammeResolver.Metadata>>>()
+                        val channelOnlyMatches = hashMapOf<String, MutableList<Pair<IptvProgram, GuideSport>>>()
+                        // Classify first; deserialize full channel records only for actual events.
+                        viewModel.iptvRepository.visitCachedGuideWindow(ids.toSet(),
+                            scanNow, scanNow + 48 * 60 * 60_000L) { id, listed ->
+                            context.ensureActive()
+                            val programme = sportsListingProgramme(listed)
+                            if (programme.title.isNotBlank() && programme.endUtcMillis > programme.startUtcMillis &&
+                                memoryStarts[id]?.contains(programme.startUtcMillis) == true) {
+                                indexedStarts.getOrPut(id) { HashSet() }.add(programme.startUtcMillis)
+                            }
+                            val meta = programmeResolver.resolve(programme, fallbacks[id])
+                            if (meta != null) matches.getOrPut(id) { arrayListOf() }.add(programme to meta)
+                            else if (allowsChannelOnlyFallback(programme, fallbacks[id]) && programme.isLive(scanNow) &&
+                                !nonEvent.containsMatchIn(programme.title) && !guidePlaceholder.containsMatchIn(programme.title)) {
+                                // Cached EPG rows use the fast classification path above. Keep
+                                // live sports channels visible there as well, even when the
+                                // provider's group is a specific sport such as Football.
+                                channelOnlyMatches.getOrPut(id) { arrayListOf() }
+                                    .add(programme to (fallbacks[id] ?: GuideSport.OTHER))
+                            }
+                        }
+                        val partialIds = memoryStarts.filter { (id, starts) -> starts.size > (indexedStarts[id]?.size ?: 0) }.keys
+                        val batch = viewModel.iptvRepository.pagedChannelsByIds(matches.keys + channelOnlyMatches.keys + partialIds)
+                            .filter { !it.enrichForFastStartup(0).isAdult }
+                        batch.forEach { channel -> matches[channel.id].orEmpty().forEach { (programme, meta) ->
+                            events.add(meta.sport, meta.identity, programme, channel, meta.competition)
+                        } }
+                        batch.forEach { channel -> channelOnlyMatches[channel.id].orEmpty().forEach { (programme, sport) ->
+                            events.addChannelOnly(sport, programme, channel)
+                        } }
+                        accumulateSportsGuideEvents(batch.filter { it.id in partialIds }, guide, scanNow, events,
+                            resolver = programmeResolver, indexedStarts = indexedStarts)
+                    }
+                    val scannedEvents = events.events()
+                    System.err.println("[Sports-Scan] candidates=${candidateIds.size} events=${scannedEvents.size} elapsed=${android.os.SystemClock.elapsedRealtime() - startedAt}ms")
+                    scannedEvents
                 }
-                val scannedEvents = events.events()
-                System.err.println("[Sports-Scan] candidates=${candidateIds.size} events=${scannedEvents.size} liveChannels=${scannedEvents.count { it.channelOnly && it.isOnAir(guideClockMillis) }} elapsed=${android.os.SystemClock.elapsedRealtime() - startedAt}ms")
-                scannedEvents
-            }
-            if (result == null) {
+                if (result == null) {
+                    sportsError = true
+                    return@collect
+                }
+                val previousEvents = sportsScan?.events.orEmpty()
+                val retained = withContext(LiveSportsWorkPolicy.dispatcher) {
+                    retainSportsEventOrder(previousEvents, result).reuseIfEqual(previousEvents)
+                }
+                val completed = SportsScanResult(request, retained)
+                sportsScan = completed
+                lastSportsScanAt = android.os.SystemClock.elapsedRealtime()
+                viewModel.cachedSportsSchedule = completed
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
                 sportsError = true
-                return@LaunchedEffect
-            }
-            sportsEvents = retainSportsEventOrder(sportsEvents, result)
-            viewModel.cachedSportsSchedule = SportsScheduleSnapshot(sportsScheduleKey, sportsEvents)
-            completedSportsScan = scanVersion
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            sportsError = true
-        } finally { sportsLoading = false }
+            } finally { sportsLoading = false }
+        }
     }
     val sidebarExpanded = !useTouchRail && categoryDrawerOpen
     // Show the guide as soon as the schedule scan has data. Metadata, channel
     // matching and artwork are enrichment passes and must not keep a usable
     // schedule behind a full-page spinner.
-    val sportsWorkLoading = sportsLoading || sportsMetadataLoading || sportsBroadcastLoading || sportsCatalogueLoading || addonLoading
-    val sportsDisplayEventsRaw = if (restoredSportsCatalogue.isNotEmpty() && (sportsWorkLoading || completedSportsScan == null) && illustratedSportsEvents.isEmpty()) restoredSportsCatalogue
-        else illustratedSportsEvents.ifEmpty { sportsEvents }
-    val sportsDisplayEvents = remember(sportsDisplayEventsRaw, sportsAddonInstallations) {
-        val allowed = sportsAddonInstallations.map { com.arflix.tv.data.model.sportsAddonInstallation(it) }.toSet()
-        sportsDisplayEventsRaw.map { it.copy(addonSources = it.addonSources.filter { source -> source.installation in allowed }) }
+    val sportsWorkLoading = sportsLoading || sportsMetadataLoading || sportsBroadcastLoading || fixtureLoading || sportsCatalogueLoading || addonLoading
+    val sportsCatalogueComplete = sportsScan?.request == sportsScanRequest &&
+        !sportsScheduleKey.epgBackfill && completedMetadataRequest === metadataRequest &&
+        completedBroadcastRequest === broadcastRequest && (sportsAddonInstallations.isEmpty() || addonReady && !addonLoading) &&
+        fixtureResult?.first === fixtureRequest && decoratedResult?.first === decoratedRequest
+    val freshSportsCatalogue = decoratedResult?.second ?: sportsEvents
+    val allowedSportsInstallations = remember(sportsAddonInstallations) {
+        sportsAddonInstallations.map { com.arflix.tv.data.model.sportsAddonInstallation(it) }.toSet()
     }
-    val sportsCatalogueComplete = completedSportsScan != null && !sportsLoading && !sportsBroadcastLoading && !sportsCatalogueLoading
-    LaunchedEffect(illustratedSportsEvents, sportsCatalogueComplete, sportsScheduleKey) {
-        if (sportsCatalogueComplete && illustratedSportsEvents.any { it.hasChannels(guideClockMillis) }) {
-            viewModel.saveSportsCatalogue(SportsScheduleSnapshot(sportsScheduleKey, illustratedSportsEvents.filter { it.hasChannels(guideClockMillis) }))
+    val eligiblePreviousCatalogue = remember(lastCompleteSportsCatalogue, allowedSportsInstallations) {
+        lastCompleteSportsCatalogue?.events.orEmpty().filterSportsInstallations(allowedSportsInstallations)
+    }
+    val eligibleFreshCatalogue = remember(freshSportsCatalogue, allowedSportsInstallations) {
+        freshSportsCatalogue.filterSportsInstallations(allowedSportsInstallations)
+    }
+    val sportsDisplayEvents = remember(eligiblePreviousCatalogue, eligibleFreshCatalogue, sportsCatalogueComplete, guideClockMillis) {
+        displaySportsCatalogue(eligiblePreviousCatalogue, eligibleFreshCatalogue, sportsCatalogueComplete, guideClockMillis)
+    }
+    LaunchedEffect(decoratedResult, sportsCatalogueComplete, sportsScheduleKey) {
+        if (sportsCatalogueComplete) {
+            val complete = eligibleFreshCatalogue.filter { it.isVisibleSportsResult(guideClockMillis) }
+            val previous = lastCompleteSportsCatalogue
+            val snapshot = SportsScheduleSnapshot(sportsScheduleKey, complete)
+            lastCompleteSportsCatalogue = snapshot
+            viewModel.cachedSportsCatalogue = snapshot
+            if (snapshot != previous && (complete.isNotEmpty() || previous?.events?.isNotEmpty() == true)) {
+                viewModel.saveSportsCatalogue(snapshot)
+            }
         }
     }
+    val sportsFollows by viewModel.sportsPreferences.follows.collectAsStateWithLifecycle(initialValue = emptyList())
+    val sportsReminders by viewModel.sportsPreferences.reminders.collectAsStateWithLifecycle(initialValue = emptyList())
+    val remindedProgrammeIds = remember(sportsReminders) { sportsReminders.remindedProgrammeIds() }
+    val sportsChannelMemory by viewModel.sportsPreferences.channelMemory.collectAsStateWithLifecycle(initialValue = emptyMap())
+    val sportsScoreAlerts by viewModel.sportsPreferences.scoreAlerts.collectAsStateWithLifecycle(initialValue = true)
+    // League networks (NBA TV, Sky Sports F1, ...) found by name in this playlist, once per playlist.
+    // A name search per network brand, so it does not depend on the broadcaster index being ready.
+    var sportsNetworkChannels by remember(broadcasterIndexKey) { mutableStateOf<Map<String, List<IptvChannel>>?>(null) }
+    LaunchedEffect(broadcasterIndexKey, sportsSelected, sportsRefresh) {
+        if (!sportsSelected || !sportsNetworkChannels.isNullOrEmpty()) return@LaunchedEffect
+        // Match the provider the same way the guide does: playlist channel ids are
+        // "<playlistId>:…", which the portal-only id helper does not recognise.
+        val providerMatches = providerMatcher(selectedProviderId, state.config)
+        val excluded = broadcasterIndexKey.excludedGroups
+        // The playlist may still be loading when Sports opens; try again a few times.
+        repeat(4) { attempt ->
+            if (state.snapshot.loadedAt.toEpochMilli() > 0L) {
+                var stages = ""
+                val found = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val raw = SPORTS_NETWORKS.flatMap { it.prefixes }.distinct().flatMap { prefix ->
+                            viewModel.iptvRepository.pagedSearchChannels(prefix, 60)
+                        }.distinctBy { it.id }
+                        val enriched = raw.map { it.enrichForFastStartup(0) }
+                        val ofProvider = enriched.filter(providerMatches)
+                        val visible = ofProvider.filter { enrichedChannel ->
+                            val channel = enrichedChannel.source
+                            val group = channel.group.trim()
+                            group !in excluded && com.arflix.tv.data.model.PlaylistGroupKey.build(channelPlaylistId(channel.id), group) !in excluded
+                        }.filter { !it.isAdult }
+                        val matched = visible.mapNotNull { enrichedChannel ->
+                            sportsNetworkForChannel(enrichedChannel.source.name)?.let { it.id to enrichedChannel.source }
+                        }
+                        stages = "raw=${raw.size} provider=${ofProvider.size} visible=${visible.size} matched=${matched.size}" +
+                            raw.take(3).joinToString(prefix = " sample=") { it.name }
+                        matched.groupBy({ it.first }, { it.second })
+                    }
+                }.getOrElse { error ->
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    System.err.println("[Sports-Networks] search failed: ${error.message}")
+                    emptyMap()
+                }
+                System.err.println("[Sports-Networks] $stages")
+                System.err.println("[Sports-Networks] attempt=$attempt networks=${found.size} channels=${found.values.sumOf { it.size }}")
+                sportsNetworkChannels = found
+                if (found.isNotEmpty()) return@LaunchedEffect
+            }
+            delay(15_000L * (attempt + 1))
+        }
+    }
+    val sportsNetworkRow = remember(sportsNetworkChannels, sportsFollows, guideClockMillis / 3_600_000L) {
+        sportsNetworkEvents(sportsNetworkChannels.orEmpty(), sportsFollows, guideClockMillis)
+    }
+    // Games of followed teams get a reminder by themselves; channels of existing
+    // reminders follow the latest catalogue.
+    LaunchedEffect(sportsDisplayEvents, sportsFollows, guideClockMillis / 600_000L) {
+        if (sportsFollows.isEmpty() && sportsReminders.isEmpty()) return@LaunchedEffect
+        val events = sportsDisplayEvents
+        val follows = sportsFollows
+        viewModel.sportsPreferences.updateReminders { it.withAutoReminders(events, follows, System.currentTimeMillis()) }
+    }
     val sportsHasVisibleEvents = remember(sportsDisplayEvents, guideClockMillis) {
-        sportsDisplayEvents.any { it.hasChannels(guideClockMillis) &&
-            (it.isOnAir(guideClockMillis) || it.isScheduledNow(guideClockMillis) || it.programme.startUtcMillis > guideClockMillis) }
+        sportsDisplayEvents.any { it.isVisibleSportsResult(guideClockMillis) }
     }
     val sportsDisplayLoading = shouldShowSportsLoading(
         hasVisibleEvents = sportsHasVisibleEvents,
         workLoading = sportsWorkLoading,
-        hasCompletedScan = completedSportsScan != null,
+        hasCompletedScan = sportsScan != null,
         scanFailed = sportsError,
     )
     val sportsDisplayFailed = !sportsDisplayLoading && sportsError && !sportsHasVisibleEvents
@@ -2282,12 +2432,19 @@ fun LiveTvScreen(
     var fullscreenGuideOpen by remember { mutableStateOf(false) }
     var quickZapOpen by remember { mutableStateOf(false) }
     var variantPickerChannel by remember { mutableStateOf<EnrichedChannel?>(null) }
+    // The channel whose guide the user is fixing (channel menu > Fix guide).
+    var guideFixChannel by remember { mutableStateOf<EnrichedChannel?>(null) }
     var sourcesChannel by remember { mutableStateOf<EnrichedChannel?>(null) }
     // Subtitle choices made on a channel this session, by channel id ("off" or a language).
     val liveSubtitleChoices = remember { mutableStateMapOf<String, String>() }
     var subtitlePickerOpen by remember { mutableStateOf(false) }
     // Audio choices made on a channel this session, by channel id (a language or track key).
-    val liveAudioChoices = remember { mutableStateMapOf<String, String>() }
+    // Remembered on this device, so a channel keeps its second language or 5.1 track next time.
+    val liveAudioChoices = remember { mutableStateMapOf<String, String>().apply { putAll(LivePlayerPrefs.audioChoices(context)) } }
+    var livePictureMode by remember { mutableStateOf(LivePlayerPrefs.pictureMode(context)) }
+    /** Sleep timer: minutes chosen on the play bar (0 = off) and when it ends. */
+    var liveSleepMinutes by remember { mutableIntStateOf(0) }
+    var liveSleepAtMs by remember { mutableStateOf<Long?>(null) }
     var audioPickerOpen by remember { mutableStateOf(false) }
     var sourcesLoading by remember { mutableStateOf(false) }
     var sourcesFailed by remember { mutableStateOf(false) }
@@ -2299,8 +2456,8 @@ fun LiveTvScreen(
         sourcesVariants = emptyList()
         try {
             sourcesVariants = withContext(Dispatchers.IO) {
-                val targetId = channel.source.epgId?.takeIf { it.isNotBlank() }
-                    ?: channel.source.tvgName?.takeIf { it.isNotBlank() }
+                // Same identity as the merged "All channels" list, so every hidden copy shows up.
+                val targetId = com.arflix.tv.data.repository.IptvChannelMerge.key(channel.source.epgId, channel.source.tvgName)
                 val candidates = viewModel.iptvRepository.pagedChannelVariants(targetId)
                     .mapIndexed { index, source -> source.enrichForFastStartup(index + 1) }
                     .filterNot { isRestrictedPlaylistGroup(it, hiddenGroupSet + restrictedGroupSet) }
@@ -2339,6 +2496,8 @@ fun LiveTvScreen(
     // A second selection on the currently playing programme offers Watch Live
     // and, only after a confident movie/series match, Stream Now.
     var programActionDialog by remember { mutableStateOf<ProgramActionData?>(null) }
+    /** A later show (or one aired without catch-up) whose details and Remind me are open. */
+    var programmeInfo by remember { mutableStateOf<ProgramActionData?>(null) }
     var programActionVodMatch by remember { mutableStateOf<ArvioMediaItem?>(null) }
     var programActionLookupInProgress by remember { mutableStateOf(false) }
     val programActionLookupGuard = remember { EpgVodLookupGuard() }
@@ -2415,13 +2574,36 @@ fun LiveTvScreen(
     var guideOpenedFromQuickZap by remember { mutableStateOf(false) }
     var guideChannel by remember { mutableStateOf<EnrichedChannel?>(null) }
     val fullscreenGuideChannelId = (guideChannel ?: playingChannel)?.id
+    // A channel's own schedule reaches days ahead: one channel from the local
+    // guide index is cheap, unlike widening the whole grid.
+    var channelScheduleAhead by remember { mutableStateOf<Pair<String, IptvNowNext>?>(null) }
+    LaunchedEffect(fullscreenGuideOpen, fullscreenGuideChannelId, guideQueryBucket) {
+        val id = fullscreenGuideChannelId
+        if (!fullscreenGuideOpen || id == null) return@LaunchedEffect
+        val anchor = guideQueryBucket * 15L * 60_000L
+        val fixes = guideFixes
+        val guideId = fixes.guideChannelOf(id) ?: return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                viewModel.iptvRepository.indexedGuideWindow(setOf(guideId), anchor - VisibleGuidePastWindowMs, anchor + ChannelScheduleFutureWindowMs)[guideId]
+                    ?.let { com.arflix.tv.data.repository.shiftGuide(it, fixes.offsetMsFor(guideId)) }
+            }.getOrNull()
+        }
+        if (loaded != null) channelScheduleAhead = id to loaded
+    }
     val fullscreenGuide = remember(
         fullscreenGuideChannelId,
         fullscreenGuideChannelId?.let { state.snapshot.nowNext[it] },
         fullscreenGuideChannelId?.let { effectiveGuideNowNext[it] },
+        channelScheduleAhead,
         guideClockMillis,
+        guideFixes,
     ) {
-        resolveFullscreenGuide(fullscreenGuideChannelId, state.snapshot.nowNext, effectiveGuideNowNext, guideClockMillis)
+        val fixedSnapshot = if (guideFixes.isEmpty) state.snapshot.nowNext
+            else fullscreenGuideChannelId?.let { id -> guideFixes.resolve(id) { state.snapshot.nowNext[it] }?.let { mapOf(id to it) } }.orEmpty()
+        val base = resolveFullscreenGuide(fullscreenGuideChannelId, fixedSnapshot, effectiveGuideNowNext, guideClockMillis)
+        val ahead = channelScheduleAhead?.takeIf { it.first == fullscreenGuideChannelId }?.second
+        if (ahead == null) base else mergeGuideSlices(base, ahead, guideClockMillis)
     }
 
     fun getAvailableCategoryIds(tree: LiveCategoryTree): List<String> {
@@ -2458,13 +2640,14 @@ fun LiveTvScreen(
         return list.distinct()
     }
 
-    LaunchedEffect(state.tvSessionLoaded, state.tvSession.lastGroupName, visibleEnrichedState.value.tree, playlistCategorySections, startupCategoryApplied) {
+    LaunchedEffect(state.tvSessionLoaded, state.tvSession.lastGroupName, visibleEnrichedState.value.tree, playlistCategorySections, startupCategoryApplied, favSet.isNotEmpty()) {
         if (startupCategoryApplied || !state.tvSessionLoaded) return@LaunchedEffect
         val tree = visibleEnrichedState.value.tree
         if (tree.top.isEmpty() && tree.global.categories.isEmpty() && playlistCategorySections.isEmpty()) return@LaunchedEffect
         selectedCategoryId = LiveTvStartup.resumeCategoryId(
             lastGroupName = state.tvSession.lastGroupName,
             availableCategoryIds = getAvailableCategoryIds(tree).toSet(),
+            hasFavorites = favSet.isNotEmpty(),
         )
         startupCategoryApplied = true
     }
@@ -2804,11 +2987,16 @@ fun LiveTvScreen(
         // open?" instead is a race: that guard reads channelMenuActions, a plain captured
         // val that is only correct after recomposition, and repeats arrive sooner.
         if (fromKeyHold) selectKeyGuard.blockCurrentPress(includeSyntheticBurst = true)
+        val nowMs = System.currentTimeMillis()
+        val guide = effectiveGuideNowNext[channel.id]?.atTime(nowMs)
         channelMenu = ChannelMenuState(
             channelId = channel.id,
             channelName = channel.name,
             isFavorite = channel.id in favSet,
             hasVariants = variantCountFor(channel, variantGroups) > 1,
+            canRestart = guide?.now?.let { IptvGuideHistory.canReplay(channel.source, it, nowMs) } == true,
+            hasNextShow = guide?.next != null,
+            groupName = channel.source.group.trim().takeIf { it.isNotBlank() },
         )
     }
 
@@ -2858,7 +3046,15 @@ fun LiveTvScreen(
         return channel.id == playingChannelId || channel.id == currentDisplayId
     }
 
+    // A game started from Sports moves on to its next channel when one fails for good.
+    var sportsFailover by remember { mutableStateOf<SportsFailover?>(null) }
+    DisposableEffect(Unit) { onDispose { viewModel.sportsPreferences.setWatchingEvent(null) } }
+
     fun playLiveFullscreen(channel: EnrichedChannel) {
+        if (sportsFailover?.covers(channel.id) != true) {
+            sportsFailover = null
+            viewModel.sportsPreferences.setWatchingEvent(null)
+        }
         invalidateProgramActionLookup()
         noteGuideUserNavigation()
         playingChannelId = channel.id
@@ -2870,6 +3066,124 @@ fun LiveTvScreen(
         fullscreenGuideOpen = false
         isFullScreen = true
         hudPokeSignal++
+    }
+
+    // A kick-off reminder asked to switch: play its first channel that this playlist has.
+    val pendingSportsSwitch by viewModel.sportsPreferences.pendingSwitch.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingSportsSwitch, state.snapshot.loadedAt) {
+        if (pendingSportsSwitch == null || state.snapshot.loadedAt.toEpochMilli() <= 0L) return@LaunchedEffect
+        val request = viewModel.sportsPreferences.consumeSwitch() ?: return@LaunchedEffect
+        if (System.currentTimeMillis() - request.requestedAt > 120_000L) return@LaunchedEffect
+        val found = withContext(Dispatchers.IO) {
+            runCatching { viewModel.iptvRepository.pagedChannelsByIds(request.channelIds) }.getOrDefault(emptyList())
+        }
+        val ordered = request.channelIds.mapNotNull { id -> found.firstOrNull { it.id == id } }
+        val channel = ordered.firstOrNull()
+        if (channel != null) {
+            sportsFailover = SportsFailover(request.eventId, request.title, ordered)
+            viewModel.sportsPreferences.setWatchingEvent(request.eventId.removePrefix("sportsdb:"))
+            playLiveFullscreen(channel.enrich(0))
+        } else sportsSelected = true
+    }
+
+    /** A channel picked on a game's sheet: remembered for its competition, with the game's other channels as failover. */
+    fun playSportsChannel(event: SportsGuideEvent, channel: IptvChannel, candidates: List<IptvChannel>) {
+        val keys = event.channelMemoryKeys()
+        if (keys.isNotEmpty()) coroutineScope.launch { viewModel.sportsPreferences.rememberChannel(keys, channel.id) }
+        sportsFailover = sportsFailoverFor(event, channel, candidates)
+        viewModel.sportsPreferences.setWatchingEvent(event.fixture?.id)
+        playLiveFullscreen(channel.enrich(0))
+    }
+
+    // -- Multiview and recordings ---------------------------------------------------------------
+    // Multiview runs on the Sports page or over the guide (a channel's menu). Either way the Live
+    // TV player is suspended while it is open, so its tiles get the connections the player gave
+    // back. Recordings run in their own service.
+    val multiviewCapacity = remember(context) { deviceMultiviewCapacity(context) }
+    var multiviewTiles by remember { mutableStateOf<List<MultiviewTile>>(emptyList()) }
+    var multiviewOpen by remember { mutableStateOf(false) }
+    var recordingsOpen by remember { mutableStateOf(false) }
+    val liveRecordings by remember(context) { com.arflix.tv.recording.LiveRecordingStore.recordings(context.applicationContext) }.collectAsState()
+    val recordedEventIds = remember(liveRecordings) { liveRecordings.filter { !it.isFinal }.mapNotNullTo(hashSetOf()) { it.eventId } }
+    LaunchedEffect(Unit) { com.arflix.tv.recording.LiveRecordingScheduler.kick(context.applicationContext) }
+    // Android 13+: without this the recording runs but shows no notification and no Stop button.
+    val notificationPermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) android.widget.Toast.makeText(context, context.getString(R.string.recording_notification_permission), android.widget.Toast.LENGTH_LONG).show()
+    }
+    fun askNotificationPermission() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!granted) runCatching { notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+    }
+    // A game opened full screen from multiview comes back to the board on Back.
+    var multiviewReturnPending by remember { mutableStateOf(false) }
+
+    fun multiviewTileFor(event: SportsGuideEvent, channels: List<IptvChannel>): MultiviewTile? {
+        val ordered = channels.distinctBy { it.id }
+        val first = ordered.firstOrNull() ?: return null
+        return MultiviewTile(key = "game:${event.id}", title = event.title, channel = first, alternates = ordered.drop(1).take(4))
+    }
+
+    fun addToMultiview(event: SportsGuideEvent, channels: List<IptvChannel>) {
+        val tile = multiviewTileFor(event, channels) ?: return
+        when (val result = multiviewTiles.adding(tile, multiviewCapacity)) {
+            is MultiviewAddResult.Added -> multiviewTiles = result.tiles
+            is MultiviewAddResult.AlreadyThere -> Unit
+            MultiviewAddResult.Full -> android.widget.Toast.makeText(
+                context, context.getString(R.string.multiview_full, multiviewCapacity), android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+        multiviewOpen = true
+    }
+
+    /** A channel's menu, "Watch in multiview": the playing channel joins too, so the first add already splits. */
+    fun addChannelToMultiview(channelId: String) {
+        val channel = visibleEnrichedState.value.index.byId[channelId]
+            ?: allDisplayChannels.firstOrNull { it.id == channelId } ?: return
+        val playing = playingChannel?.takeIf { playingCatchupProgram == null }?.let { channelMultiviewTile(it.source) }
+        when (val result = multiviewTiles.addingChannel(channelMultiviewTile(channel.source), playing, multiviewCapacity)) {
+            is MultiviewAddResult.Added -> multiviewTiles = result.tiles
+            is MultiviewAddResult.AlreadyThere -> Unit
+            MultiviewAddResult.Full -> android.widget.Toast.makeText(
+                context, context.getString(R.string.multiview_full_channels, multiviewCapacity), android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+        multiviewOpen = true
+    }
+
+    fun toggleRecording(event: SportsGuideEvent, channels: List<IptvChannel>) {
+        val app = context.applicationContext
+        val existing = liveRecordings.firstOrNull { it.eventId == event.id && !it.isFinal }
+        if (existing != null) {
+            com.arflix.tv.recording.LiveRecordingScheduler.cancel(app, existing.id)
+            android.widget.Toast.makeText(context, context.getString(R.string.recording_cancelled_toast), android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val recordable = channels.distinctBy { it.id }.filter { it.drmInfo == null && !it.id.startsWith("sports-addon:") }
+        if (recordable.isEmpty()) {
+            android.widget.Toast.makeText(context, context.getString(R.string.recording_error_protected), android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        com.arflix.tv.recording.LiveRecordingScheduler.add(app, com.arflix.tv.recording.LiveRecording(
+            id = com.arflix.tv.recording.LiveRecordingScheduler.newId(),
+            title = event.title,
+            channels = recordable.take(5),
+            programmeStart = event.programme.startUtcMillis,
+            programmeEnd = event.programme.endUtcMillis,
+            createdAt = System.currentTimeMillis(),
+            eventId = event.id,
+            sport = event.sport.name,
+        ))
+        askNotificationPermission()
+        val live = event.programme.startUtcMillis <= System.currentTimeMillis()
+        android.widget.Toast.makeText(
+            context,
+            context.getString(if (live) R.string.recording_started_toast else R.string.recording_scheduled_toast, event.title),
+            android.widget.Toast.LENGTH_LONG,
+        ).show()
     }
 
     fun playAddonSource(event: com.arflix.tv.data.model.SportsAddonEvent, stream: com.arflix.tv.data.repository.SportsAddonStream) {
@@ -2983,6 +3297,7 @@ fun LiveTvScreen(
             }
             EpgInteractionAction.ResolveVodOrPlayFullscreen -> resolveVodOrPlayFullscreen(channel, program)
             EpgInteractionAction.PlayLiveFullscreen -> playLiveFullscreen(channel)
+            EpgInteractionAction.ShowProgrammeInfo -> programmeInfo = ProgramActionData(channel, program)
             EpgInteractionAction.NoOp,
             EpgInteractionAction.ShowVodDialog -> Unit
         }
@@ -3060,80 +3375,16 @@ fun LiveTvScreen(
     }
 
     val playbackConnections = remember { com.arflix.tv.network.IptvPlaybackConnections() }
-    val iptvHttpClient = remember {
-        OkHttpClient.Builder()
-            .addInterceptor(playbackConnections)
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(true)
-            .addInterceptor(IptvProviderRequestGuard.shared.preflightInterceptor(playback = true))
-            .addNetworkInterceptor(IptvProviderRequestGuard.shared.playbackInterceptor())
-            .dns(OkHttpProvider.dns)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            // An idle live socket should fail, not freeze startup for five minutes.
-            // No total call timeout: healthy continuous streams may run indefinitely.
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
-    }
-    val baseRequestHeaders = remember {
-        mapOf(
-            "Accept" to "*/*",
-            "Accept-Encoding" to "identity",
-            "User-Agent" to OkHttpProvider.userAgentOr(IptvPlaybackUserAgent),
-            "Connection" to "keep-alive"
-        )
-    }
+    // Builders live outside this composable to keep LiveTvScreen() under the JVM 64 KB method limit.
+    val iptvHttpClient = remember { buildLiveIptvHttpClient(playbackConnections) }
+    val baseRequestHeaders = remember { liveBaseRequestHeaders() }
     val iptvDataSourceFactory = remember(iptvHttpClient, baseRequestHeaders) {
-        OkHttpDataSource.Factory(iptvHttpClient)
-            .setUserAgent(OkHttpProvider.userAgentOr(IptvPlaybackUserAgent))
-            .setDefaultRequestProperties(baseRequestHeaders)
+        buildLiveDataSourceFactory(iptvHttpClient, baseRequestHeaders)
     }
-    val mediaSourceFactory = remember(iptvDataSourceFactory) {
-        DefaultMediaSourceFactory(context, iptvExtractorsFactory())
-            .setDataSourceFactory(iptvDataSourceFactory)
-            .setLoadErrorHandlingPolicy(IptvLoadErrorHandlingPolicy())
-    }
-    val livePlaybackBufferProfile = remember(context) {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        buildLiveTvBufferProfile(
-            memoryClassMb = activityManager?.memoryClass ?: 384,
-            isLowRamDevice = activityManager?.isLowRamDevice == true
-        )
-    }
-    val liveLoadControl = remember(livePlaybackBufferProfile) {
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                livePlaybackBufferProfile.minBufferMs,
-                livePlaybackBufferProfile.maxBufferMs,
-                livePlaybackBufferProfile.bufferForPlaybackMs,
-                livePlaybackBufferProfile.bufferForPlaybackAfterRebufferMs
-            )
-            .setTargetBufferBytes(livePlaybackBufferProfile.targetBufferBytes)
-            // MUST be false: with time-prioritised thresholds ExoPlayer keeps buffering
-            // toward maxBufferMs even past targetBufferBytes. Buffer chunks live on the
-            // Java heap, so a 4K live stream could allocate hundreds of MB — pinning the
-            // 384MB-capped heap at 0% free. That caused OOM crashes while navigating the
-            // Live TV page AND the heavy initial buffering (bandwidth burned prefetching
-            // minutes of stream while GC stalls starved the player).
-            .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(livePlaybackBufferProfile.backBufferMs, true)
-            .build()
-        // Holds playback back so AI subtitles get audio ahead of time; a no-op until asked to.
-        SubtitleLookaheadLoadControl(loadControl)
-    }
-    val exoPlayer = remember(liveLoadControl) {
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(liveLoadControl)
-            // A live stream whose buffer stops moving while buffering raises an error after
-            // this long, which the retry below recovers, instead of a spinner for ten minutes.
-            .setStuckBufferingDetectionTimeoutMs(LIVE_STUCK_BUFFERING_TIMEOUT_MS)
-            .build().apply {
-                playWhenReady = true
-                videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
-            }
-    }
+    val mediaSourceFactory = remember(iptvDataSourceFactory) { buildLiveMediaSourceFactory(context, iptvDataSourceFactory) }
+    val livePlaybackBufferProfile = remember(context) { liveBufferProfileFor(context) }
+    val liveLoadControl = remember(livePlaybackBufferProfile) { buildLiveLoadControl(livePlaybackBufferProfile) }
+    val exoPlayer = remember(liveLoadControl) { buildLiveExoPlayer(context, mediaSourceFactory, liveLoadControl) }
 
     val liveNetwork = rememberIptvNetworkWatch()
     val liveStreamGate = remember(exoPlayer) {
@@ -3413,15 +3664,16 @@ fun LiveTvScreen(
             playbackConnections.cancelAllAsync(iptvHttpClient)
         }
     }
-    val sportsHiddenPlayback by rememberUpdatedState(sportsSelected && !isFullScreen)
+    // Sports and multiview both take the screen, and multiview also takes the connections.
+    val sportsHiddenPlayback by rememberUpdatedState((sportsSelected || multiviewOpen) && !isFullScreen)
     var resumeAfterSports by remember(exoPlayer) { mutableStateOf(false) }
-    LaunchedEffect(sportsSelected, isFullScreen, exoPlayer, playbackForeground) {
+    LaunchedEffect(sportsSelected, multiviewOpen, isFullScreen, exoPlayer, playbackForeground) {
         if (!playbackForeground) return@LaunchedEffect
         if (playbackSession.resume(isLive = playingCatchupProgram == null, allowed = !sportsHiddenPlayback, retainedSourceUsable = liveStreamGate.retainedSourceUsable)) {
             if (!playbackSession.resumesPlaying) liveRetunePausedFor = playingChannelId
             liveRetuneSignal++
         }
-        if (sportsSelected && !isFullScreen) {
+        if ((sportsSelected || multiviewOpen) && !isFullScreen) {
             resumeAfterSports = resumeAfterSports || exoPlayer.playWhenReady
             playbackSession.suspend()
         } else if (resumeAfterSports) {
@@ -3464,6 +3716,50 @@ fun LiveTvScreen(
     var lastPreparedCatchupOffsetMs by remember { mutableLongStateOf(-1L) }
     var playerRetryCount by remember { mutableIntStateOf(0) }
     var playbackDiagnostic by remember { mutableStateOf<PlaybackDiagnostic?>(null) }
+    LaunchedEffect(liveSleepAtMs) {
+        val at = liveSleepAtMs ?: return@LaunchedEffect
+        delay((at - System.currentTimeMillis()).coerceAtLeast(0L))
+        liveSleepAtMs = null
+        liveSleepMinutes = 0
+        exoPlayer.pause()
+        if (isFullScreen) exitFullScreenPlayback()
+    }
+    LaunchedEffect(playbackDiagnostic) {
+        val failed = playbackDiagnostic?.takeIf { it.severity == PlaybackDiagnosticSeverity.Error } ?: return@LaunchedEffect
+        val failedId = playingChannelId
+        if (playingCatchupProgram != null || failedId == null) return@LaunchedEffect
+        // Any channel, not only a game: when it fails for good, move on to another
+        // copy of it (HD/FHD/SD or another playlist), each tried once.
+        val failover = sportsFailover?.takeIf { it.covers(failedId) }
+            ?: run {
+                val channel = playingChannel?.takeIf { it.id == failedId } ?: return@LaunchedEffect
+                val copies = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val key = com.arflix.tv.data.repository.IptvChannelMerge.key(channel.source.epgId, channel.source.tvgName)
+                        viewModel.iptvRepository.pagedChannelVariants(key)
+                            .filterNot { isRestrictedPlaylistGroup(it, hiddenGroupSet + restrictedGroupSet) }
+                    }.getOrDefault(emptyList())
+                }
+                channelCopyFailover(channel.source, copies)
+            }
+            ?: return@LaunchedEffect
+        if (playingChannelId != failedId) return@LaunchedEffect
+        val (next, updated) = failover.next(failedId) ?: return@LaunchedEffect
+        System.err.println("[Sports] Channel failed (${failed.detail}); trying the next channel for ${failover.title}")
+        playbackDiagnostic = PlaybackDiagnostic(
+            title = context.getString(R.string.sports_failover_switching, next.name),
+            detail = failover.title,
+            severity = PlaybackDiagnosticSeverity.Warning,
+        )
+        sportsFailover = updated
+        // Not in this effect: the notice above restarts it.
+        coroutineScope.launch {
+            delay(1_500)
+            if (sportsFailover === updated && playingChannelId == failedId) {
+                if (isFullScreen) playLiveFullscreen(next.enrich(0)) else playVariant(next.enrich(0))
+            }
+        }
+    }
 
     fun prepareStream(
         stream: String,
@@ -3559,6 +3855,7 @@ fun LiveTvScreen(
         if (initialPositionMs > 0L) exoPlayer.setMediaSource(source, initialPositionMs)
         else exoPlayer.setMediaSource(source)
         exoPlayer.prepare()
+        LiveTvPerf.prepared()
         exoPlayer.playWhenReady = true
         exoPlayer.play()
         lastPreparedStreamUrl = stream
@@ -3635,8 +3932,10 @@ fun LiveTvScreen(
         playerPositionMs = target
         exoPlayer.playWhenReady = true
         if (seekInStream) {
+            pendingCatchupSeekReopenMs = target.takeIf { targetAnchor != catchupUrlAnchorOffsetMs }
             exoPlayer.seekTo(target - catchupUrlAnchorOffsetMs)
         } else {
+            pendingCatchupSeekReopenMs = null
             catchupPlaybackOffsetMs = target
             lastPreparedStreamUrl = null
             catchupReloadSignal++
@@ -3650,6 +3949,26 @@ fun LiveTvScreen(
                 "inSegment=$targetInSegment seekInStream=$seekInStream exo=${exoPlayer.currentPosition}"
         )
         hudPokeSignal++
+    }
+
+    fun reopenCatchupAtPendingSeek(reason: String): Boolean {
+        val target = pendingCatchupSeekReopenMs ?: return false
+        pendingCatchupSeekReopenMs = null
+        if (playingCatchupProgram == null) return false
+        System.err.println("[IPTV-Catchup] in-stream seek failed ($reason); reopening at target=$target")
+        catchupPlaybackOffsetMs = target
+        playerPositionMs = target
+        lastPreparedStreamUrl = null
+        playerIsBuffering = true
+        catchupReloadSignal++
+        return true
+    }
+
+    // An in-stream seek that is still loading after a few seconds is treated like a failed one.
+    LaunchedEffect(pendingCatchupSeekReopenMs) {
+        if (pendingCatchupSeekReopenMs == null) return@LaunchedEffect
+        delay(CatchupSeekReopenAfterMs)
+        if (exoPlayer.playbackState != Player.STATE_READY) reopenCatchupAtPendingSeek("stalled")
     }
 
     fun seekToPosition(targetMs: Long) {
@@ -3765,6 +4084,13 @@ fun LiveTvScreen(
                 "[IPTV] Failed to resolve playable stream catchup=${playingCatchupProgram != null} " +
                     "channel=${sourceChannel?.id.orEmpty()} reason=${error.message}"
             )
+            // A replay the provider cannot serve falls back to live with the notice up,
+            // instead of leaving the last frame frozen on screen.
+            if (playingCatchupProgram != null) {
+                playingCatchupProgram = null
+                catchupPlaybackOffsetMs = 0L
+                hudPokeSignal++
+            }
             return@LaunchedEffect
         }
         val headers = sourceChannel?.requestHeaders.orEmpty()
@@ -3797,6 +4123,7 @@ fun LiveTvScreen(
         }
     }
 
+    val sourceFailover = remember { LiveSourceFailover() }
     DisposableEffect(
         exoPlayer,
         lastPreparedStreamUrl,
@@ -3816,8 +4143,11 @@ fun LiveTvScreen(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 playerIsBuffering = (playbackState == Player.STATE_BUFFERING)
                 if (playbackState == Player.STATE_READY) {
+                    LiveTvPerf.ready()
                     playbackDiagnostic = null
                     playerIsBuffering = false
+                    pendingCatchupSeekReopenMs = null
+                    sourceFailover.onPlaying()
                     if (liveReadySinceMs == null) liveReadySinceMs = android.os.SystemClock.elapsedRealtime()
                 }
                 if (isLiveDropEnd(playbackState, exoPlayer.duration, playingCatchupProgram != null, liveStreamGate.isLimited,
@@ -3830,6 +4160,10 @@ fun LiveTvScreen(
                         )
                     )
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                LiveTvPerf.firstFrame()
             }
 
             override fun onIsLoadingChanged(isLoading: Boolean) {
@@ -3845,6 +4179,7 @@ fun LiveTvScreen(
                 // This device closed that session on purpose, so it says nothing about the source.
                 if (com.arflix.tv.network.isIptvStreamSessionClosed(error)) return
                 if (!playbackForeground || sportsHiddenPlayback) return
+                if (reopenCatchupAtPendingSeek("error=${error.errorCodeName}")) return
                 val prepared = lastPreparedStreamUrl ?: return
                 val detectedHls = error.iptvHlsFormatDetected()
                 if (detectedHls?.sourceUrl == prepared && !lastPreparedIsHls &&
@@ -3926,17 +4261,60 @@ fun LiveTvScreen(
                     isIptvProviderRequestPaused(error) ||
                     iptvProviderCooldownMs(httpCode ?: 0, null, 0L) > 0L ||
                     (cleanEof && !liveEofRestartAllowed(liveEofRestarts))) {
-                    playbackDiagnostic = PlaybackDiagnostic(
-                        title = context.getString(R.string.live_diag_playback_failed),
-                        detail = "${error.errorCodeName}: ${classifyPlaybackError(error)}",
-                        severity = PlaybackDiagnosticSeverity.Error,
-                    )
-                    System.err.println(
-                        "[IPTV] Live playback failed after retries code=${error.errorCode} " +
-                            "name=${error.errorCodeName} status=${httpResponseCode(error) ?: "-"} " +
-                            "attempts=$maxRetryCount candidates=$catchupCandidateCount " +
-                            "url=${redactPlaybackUrl(prepared)}"
-                    )
+                    val showFailure = {
+                        playbackDiagnostic = PlaybackDiagnostic(
+                            title = context.getString(R.string.live_diag_playback_failed),
+                            detail = "${error.errorCodeName}: ${classifyPlaybackError(error)}",
+                            severity = PlaybackDiagnosticSeverity.Error,
+                        )
+                        System.err.println(
+                            "[IPTV] Live playback failed after retries code=${error.errorCode} " +
+                                "name=${error.errorCodeName} status=${httpResponseCode(error) ?: "-"} " +
+                                "attempts=$maxRetryCount candidates=$catchupCandidateCount " +
+                                "url=${redactPlaybackUrl(prepared)}"
+                        )
+                    }
+                    if (retryChannel == null) {
+                        showFailure()
+                        return
+                    }
+                    // Every retry on this server failed: move the source to its next backup URL.
+                    retryJob?.cancel()
+                    retryJob = coroutineScope.launch {
+                        val failedChannelId = playingChannelId
+                        if (!sourceFailover.switchAfterFailure(viewModel.iptvRepository, retryChannel)) {
+                            showFailure()
+                            return@launch
+                        }
+                        if (!playbackForeground || sportsHiddenPlayback || playingChannelId != failedChannelId) return@launch
+                        val backupTarget = runCatching {
+                            viewModel.resolvePlayableStreamUrl(
+                                channel = retryChannel,
+                                program = retryStreamProgram ?: retryProgram,
+                                forceRefresh = true,
+                            )
+                        }.getOrElse { resolveError ->
+                            if (resolveError is kotlinx.coroutines.CancellationException) throw resolveError
+                            showFailure()
+                            return@launch
+                        }
+                        System.err.println("[IPTV] Switching to backup server url=${redactPlaybackUrl(backupTarget.url)}")
+                        playbackDiagnostic = PlaybackDiagnostic(
+                            title = context.getString(R.string.live_diag_switching_server),
+                            detail = classifyPlaybackError(error),
+                            severity = PlaybackDiagnosticSeverity.Warning,
+                        )
+                        prepareStream(
+                            stream = backupTarget.url,
+                            isHls = backupTarget.isHls,
+                            headers = retryChannel.requestHeaders,
+                            resetRetry = true,
+                            initialPositionMs = if (retryProgram != null) (playerPositionMs - catchupUrlAnchorOffsetMs).coerceAtLeast(0L) else 0L,
+                            drmInfo = retryChannel.drmInfo,
+                            forcePrepare = true,
+                            resolvedMimeType = backupTarget.mimeType,
+                        )
+                    }.also { liveStreamGate.track(it) }
                     return
                 }
                 val retryHeaders = retryChannel?.requestHeaders ?: lastPreparedHeaders
@@ -4047,7 +4425,8 @@ fun LiveTvScreen(
     }
 
     BackHandler(enabled = searchOpen) { searchOpen = false }
-    val channelMenuActions = channelMenu?.let { menu ->
+    // A local function compiles to its own method; inline here it pushed LiveTvScreen past the JVM limit.
+    fun channelMenuActionsFor(menu: ChannelMenuState): List<ChannelMenuAction> =
         buildChannelMenuActions(
             isFavorite = menu.isFavorite,
             hasVariants = menu.hasVariants,
@@ -4067,9 +4446,42 @@ fun LiveTvScreen(
                 channelMenu = null
                 visibleEnrichedState.value.index.byId[menu.channelId]?.let { openVariantPicker(it) }
             },
+            canRestart = menu.canRestart,
+            onRestart = {
+                channelMenu = null
+                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val nowMs = System.currentTimeMillis()
+                val live = effectiveGuideNowNext[menu.channelId]?.atTime(nowMs)?.now
+                if (channel != null && live != null) playProgramInFullscreen(live, channel)
+            },
+            hasNextShow = menu.hasNextShow,
+            onNextShow = {
+                channelMenu = null
+                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val next = effectiveGuideNowNext[menu.channelId]?.atTime(System.currentTimeMillis())?.next
+                if (channel != null && next != null) programmeInfo = ProgramActionData(channel, next)
+            },
+            onAddToMultiview = {
+                channelMenu = null
+                addChannelToMultiview(menu.channelId)
+            },
+            onFixGuide = {
+                channelMenu = null
+                guideFixChannel = visibleEnrichedState.value.index.byId[menu.channelId]
+                    ?: visibleEnrichedState.value.all.firstOrNull { it.id == menu.channelId }
+            },
+            canHideGroup = menu.groupName != null,
+            onHideGroup = {
+                channelMenu = null
+                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val group = menu.groupName
+                if (group != null) {
+                    noteGuideUserNavigation()
+                    viewModel.toggleHiddenGroup(channel?.let { playlistIdOf(it, state.config) }, group)
+                }
+            },
         )
-    }.orEmpty()
-
+    val channelMenuActions = channelMenu?.let(::channelMenuActionsFor).orEmpty()
     BackHandler(enabled = channelMenu != null) { channelMenu = null }
     val dismissAccountBusy: () -> Unit = {
         liveAccountBusy = null
@@ -4137,6 +4549,8 @@ fun LiveTvScreen(
                         // row still receives keys. Handle it here at the outermost preview
                         // node and swallow everything — including KeyUp — while it is open,
                         // otherwise the row underneath navigates or opens the channel.
+                        // Multiview owns every key while it is on screen.
+                        if (multiviewOpen && !isFullScreen) return@onPreviewKeyEvent false
                         val isSelectKey = event.key == Key.DirectionCenter || event.key == Key.Enter
                         if (isSelectKey) {
                             if (selectKeyGuard.consume(
@@ -4268,7 +4682,10 @@ fun LiveTvScreen(
                                         true
                                     }
                                     Key.DirectionDown -> {
-                                        if (!state.isConfigured && state.snapshot.channels.isEmpty() && sportsAddonInstallations.isEmpty()) {
+                                        if (sportsSelected) {
+                                            focusZone = LiveTvFocusZone.SPORTS
+                                            sportsFocusSignal++
+                                        } else if (!state.isConfigured && state.snapshot.channels.isEmpty() && sportsAddonInstallations.isEmpty()) {
                                             focusZone = LiveTvFocusZone.CATEGORY_LIST
                                             runCatching { emptyStateButtonFocus.requestFocus() }
                                         } else {
@@ -4285,6 +4702,7 @@ fun LiveTvScreen(
                                                 SidebarItem.HOME -> onNavigateToHome()
                                                 SidebarItem.WATCHLIST -> onNavigateToWatchlist()
                                                 SidebarItem.TV -> Unit
+                                                SidebarItem.NEWS -> com.arflix.tv.ui.components.NewsNavigation.open(); SidebarItem.MUSIC -> com.arflix.tv.ui.components.MusicNavigation.open()
                                                 SidebarItem.SETTINGS -> onNavigateToSettings()
                                                 null -> Unit
                                             }
@@ -4331,8 +4749,9 @@ fun LiveTvScreen(
                 )
             } else if (!state.isConfigured && state.snapshot.channels.isEmpty() && sportsAddonInstallations.isEmpty()) {
             EmptyStatePane(
-                message = stringResource(R.string.live_empty_no_playlist),
-                actionLabel = stringResource(R.string.live_btn_open_settings),
+                message = if (isTouchDevice) stringResource(R.string.mobile_live_empty_hint) else stringResource(R.string.live_empty_no_playlist),
+                touchTitle = stringResource(R.string.mobile_live_empty_title),
+                actionLabel = if (isTouchDevice) stringResource(R.string.mobile_live_empty_action) else stringResource(R.string.live_btn_open_settings),
                 onAction = onNavigateToIptvSettings ?: onNavigateToSettings,
                 isFocused = focusZone != LiveTvFocusZone.TOPBAR,
                 focusRequester = emptyStateButtonFocus,
@@ -4344,6 +4763,10 @@ fun LiveTvScreen(
         } else {
             if (isTouchDevice) {
                 val groupHomeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+                // Animate page changes only, never the first paint of Live TV.
+                val lastTouchMode = remember { arrayOf<LiveTvStartup.LiveTvMode?>(null) }
+                val touchModeChanged = lastTouchMode[0] != null && lastTouchMode[0] != currentMode
+                SideEffect { lastTouchMode[0] = currentMode }
                 if (currentMode == LiveTvStartup.LiveTvMode.GroupHome) {
                 val mobileAllChannelsCount = remember(
                     visibleEnrichedState.value.tree,
@@ -4450,6 +4873,7 @@ fun LiveTvScreen(
                     listState = groupHomeListState,
                     modifier = Modifier
                         .fillMaxSize()
+                        .livePageEnter(animate = touchModeChanged, forward = false)
                         .padding(top = contentTopPadding),
                 )
             } else {
@@ -4457,6 +4881,7 @@ fun LiveTvScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .livePageEnter(animate = touchModeChanged, forward = true)
                         .padding(top = contentTopPadding),
                 ) {
                     Row(
@@ -4479,7 +4904,7 @@ fun LiveTvScreen(
                         )
                         Text(
                             text = if (sportsSelected) stringResource(R.string.live_quick_sports)
-                            else (sportsSidebarTree.byId(selectedCategoryId)?.label ?: "All channels"),
+                            else liveCategoryLabel(sportsSidebarTree.byId(selectedCategoryId)?.let { customGroupName(it, liveGroupNames) ?: it.label } ?: "All Channels"),
                             style = ArflixTypography.heroTitle.copy(fontSize = 24.sp),
                             color = TextPrimary,
                             modifier = Modifier.weight(1f),
@@ -4541,7 +4966,7 @@ fun LiveTvScreen(
                     }
                     if (!sportsSelected) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.live_channels_count, selectedCategoryTotalCount), color = TextSecondary, fontSize = 13.sp)
+                        Text(liveChannelsLabel(selectedCategoryTotalCount), color = TextSecondary, fontSize = 13.sp)
                         androidx.compose.material3.TextButton(onClick = { mobileChannelGuide = !mobileChannelGuide }) {
                             androidx.compose.material3.Text(stringResource(if (mobileChannelGuide) R.string.live_quick_all_channels else R.string.channel_guide), color = Color.White)
                         }
@@ -4551,6 +4976,7 @@ fun LiveTvScreen(
                         favorites = favSet, onSelect = { selectChannel(it) },
                         onToggleFavorite = { viewModel.toggleFavoriteChannel(it) },
                         onLongPress = { openChannelMenu(it, false) }, onVisibleRange = ::onGuideVisibleRange,
+                        guideLoadedIds = indexedGuideLoadedIds, hasGuideSource = state.hasPotentialGuideSource,
                         modifier = Modifier.weight(1f))
                     else if (sportsSelected) SportsGuidePane(
                         events = sportsDisplayEvents, now = guideClockMillis, loading = sportsDisplayLoading, clockFormat = sportsClockFormat,
@@ -4562,8 +4988,27 @@ fun LiveTvScreen(
                             currentMode = LiveTvStartup.LiveTvMode.GroupHome
                         },
                         onPlay = { channel -> playLiveFullscreen(channel.enrich(0)) },
+                        onPlayFromEvent = ::playSportsChannel,
+                        onMultiview = ::addToMultiview,
+                        onRecord = ::toggleRecording,
+                        recordedEventIds = recordedEventIds,
+                        onOpenMultiview = { multiviewOpen = true },
+                        onOpenRecordings = { recordingsOpen = true },
+                        networkEvents = sportsNetworkRow,
+                        channelMemory = sportsChannelMemory,
+                        loadGameDetails = viewModel::loadSportsGameDetails,
+                        scoreAlerts = sportsScoreAlerts,
+                        onToggleScoreAlerts = { on -> coroutineScope.launch { viewModel.sportsPreferences.setScoreAlerts(on) } },
                         resolveAddon = viewModel.sportsAddons::resolve,
                         onPlayAddon = ::playAddonSource,
+                        follows = sportsFollows,
+                        reminders = sportsReminders,
+                        fixtures = sportsArtwork,
+                        loadDayFixtures = viewModel::loadSportsMetadataDay,
+                        onToggleFollow = { follow -> coroutineScope.launch { viewModel.sportsPreferences.toggleFollow(follow) } },
+                        onToggleReminder = { event, on ->
+                            coroutineScope.launch { viewModel.sportsPreferences.updateReminders { it.withReminder(event, on) } }
+                        },
                         sidebarOpen = false,
                         showHeader = false,
                         onOpenSearch = { searchOpen = true },
@@ -4605,6 +5050,7 @@ fun LiveTvScreen(
                         onProgramFocused = { channel, programme -> focusedProgramme = channel to programme },
                         onChannelLongPress = { channel, fromKeyHold -> openChannelMenu(channel, fromKeyHold) },
                         favorites = favSet,
+                        remindedProgrammeIds = remindedProgrammeIds,
                         variantCountFor = { channel -> variantCountFor(channel, variantGroups) },
                         onMoveLeftFromChannels = { focusPlaylistSearch() },
                         onBackToGroups = null,
@@ -4725,9 +5171,32 @@ fun LiveTvScreen(
                         focusSignal = sportsFocusSignal,
                         onContentFocused = { focusZone = LiveTvFocusZone.SPORTS; categoryDrawerOpen = false },
                         onOpenCategories = { openCategoryDrawer() },
+                        onExitUp = {
+                            topBarFocusIndex = topBarSelectedIndex(SidebarItem.TV, hasProfile).coerceIn(0, maxTopBarIndex)
+                            focusZone = LiveTvFocusZone.TOPBAR
+                        },
                         onPlay = { channel -> playLiveFullscreen(channel.enrich(0)) },
+                        onPlayFromEvent = ::playSportsChannel,
+                        onMultiview = ::addToMultiview,
+                        onRecord = ::toggleRecording,
+                        recordedEventIds = recordedEventIds,
+                        onOpenMultiview = { multiviewOpen = true },
+                        onOpenRecordings = { recordingsOpen = true },
+                        networkEvents = sportsNetworkRow,
+                        channelMemory = sportsChannelMemory,
+                        loadGameDetails = viewModel::loadSportsGameDetails,
+                        scoreAlerts = sportsScoreAlerts,
+                        onToggleScoreAlerts = { on -> coroutineScope.launch { viewModel.sportsPreferences.setScoreAlerts(on) } },
                         resolveAddon = viewModel.sportsAddons::resolve,
                         onPlayAddon = ::playAddonSource,
+                        follows = sportsFollows,
+                        reminders = sportsReminders,
+                        fixtures = sportsArtwork,
+                        loadDayFixtures = viewModel::loadSportsMetadataDay,
+                        onToggleFollow = { follow -> coroutineScope.launch { viewModel.sportsPreferences.toggleFollow(follow) } },
+                        onToggleReminder = { event, on ->
+                            coroutineScope.launch { viewModel.sportsPreferences.updateReminders { it.withReminder(event, on) } }
+                        },
                         modifier = Modifier.weight(1f),
                         sidebarOpen = sidebarExpanded,
                     ) else EpgGrid(
@@ -4768,6 +5237,7 @@ fun LiveTvScreen(
                         onProgramFocused = { channel, programme -> focusedProgramme = channel to programme },
                         onChannelLongPress = { channel, fromKeyHold -> openChannelMenu(channel, fromKeyHold) },
                         favorites = favSet,
+                        remindedProgrammeIds = remindedProgrammeIds,
                         variantCountFor = { channel -> variantCountFor(channel, variantGroups) },
                         // onOpenVariants dropped: quality variants are now an item in the
                         // channel long-press menu, so EpgGrid no longer takes that callback.
@@ -4985,6 +5455,7 @@ fun LiveTvScreen(
                         if (view.player !== exoPlayer) {
                             view.player = exoPlayer
                         }
+                        if (view.resizeMode != livePictureMode.resizeMode) view.resizeMode = livePictureMode.resizeMode
                         // With AI subtitles the stream's own subtitles are only read, not shown.
                         view.subtitleView?.visibility =
                             if (liveAiShows) android.view.View.INVISIBLE else android.view.View.VISIBLE
@@ -5014,7 +5485,8 @@ fun LiveTvScreen(
                         streamBitrate = streamStats.bitrate,
                         categoryName = categoryTitle,
                         isCatchupMode = playingCatchupProgram != null,
-                        isPlaying = if (playingCatchupProgram != null) playerPlayWhenReady else playerIsPlaying,
+                        // A live channel that is loading or retrying is not paused: keep the Pause icon up.
+                        isPlaying = playerPlayWhenReady || playerIsPlaying || (playingCatchupProgram == null && playerIsBuffering),
                         isBuffering = playerIsBuffering,
                         playbackPositionMs = playerPositionMs,
                         playbackDurationMs = playerDurationMs,
@@ -5030,6 +5502,35 @@ fun LiveTvScreen(
                             null
                         },
                         onGuideClick = { openFullscreenGuide() },
+                        pictureLabel = stringResource(
+                            when (livePictureMode) {
+                                LivePictureMode.Fit -> R.string.live_picture_fit
+                                LivePictureMode.Fill -> R.string.live_picture_fill
+                                LivePictureMode.Stretch -> R.string.live_picture_stretch
+                            }
+                        ),
+                        onPictureClick = {
+                            livePictureMode = livePictureMode.next()
+                            LivePlayerPrefs.savePictureMode(context, livePictureMode)
+                        },
+                        sleepLabel = if (liveSleepMinutes == 0) stringResource(R.string.live_sleep_off)
+                            else stringResource(R.string.live_sleep_minutes, liveSleepMinutes),
+                        sleepActive = liveSleepMinutes != 0,
+                        // Forward only means something inside a recording; live is already at the edge.
+                        forwardEnabled = playingCatchupProgram != null,
+                        seekable = livePlayerSeekable(
+                            catchup = playingCatchupProgram != null,
+                            canReplayNow = currentNowNext?.now?.let {
+                                IptvGuideHistory.canReplay(playingChannel?.source, it, System.currentTimeMillis())
+                            } == true,
+                            playerSeekable = exoPlayer.isCurrentMediaItemSeekable,
+                            playerDurationMs = exoPlayer.duration,
+                        ),
+                        onSleepClick = {
+                            liveSleepMinutes = nextSleepStep(liveSleepMinutes)
+                            liveSleepAtMs = if (liveSleepMinutes == 0) null
+                                else System.currentTimeMillis() + liveSleepMinutes * 60_000L
+                        },
                         onSubtitlesClick = { subtitlePickerOpen = true }
                             .takeIf {
                                 withAiSubtitlesOption(
@@ -5051,7 +5552,7 @@ fun LiveTvScreen(
                             if (playingCatchupProgram != null) {
                                 toggleCatchupPlayback()
                             } else {
-                                if (exoPlayer.isPlaying) {
+                                if (exoPlayer.playWhenReady) {
                                     exoPlayer.pause()
                                     playerPlayWhenReady = false
                                 } else {
@@ -5072,17 +5573,15 @@ fun LiveTvScreen(
                                 playerPositionMs, currentNowNext?.now, System.currentTimeMillis())
                             seekToPosition(currentElapsed + 10_000L)
                         },
+                        // Same zap as CH-/CH+: stays in fullscreen (selectChannel tuned a
+                        // different channel in the mini player and dropped out of it).
                         onPreviousCatchupClick = {
-                            val curIdx = filteredChannels.indexOfFirst { it.id == playingChannel?.id }
-                            if (curIdx > 0) {
-                                selectChannel(filteredChannels[curIdx - 1])
-                            }
+                            zap(-1)
+                            hudPokeSignal++
                         },
                         onNextCatchupClick = {
-                            val curIdx = filteredChannels.indexOfFirst { it.id == playingChannel?.id }
-                            if (curIdx in 0 until filteredChannels.size - 1) {
-                                selectChannel(filteredChannels[curIdx + 1])
-                            }
+                            zap(1)
+                            hudPokeSignal++
                         },
                         onReplayClick = {
                             val nowProgram = currentNowNext?.now
@@ -5157,6 +5656,9 @@ fun LiveTvScreen(
                     selectedProgram = playingCatchupProgram,
                     clockTickMillis = guideClockMillis,
                     isTouchDevice = isTouchDevice,
+                    onProgramInfo = { program ->
+                        (guideChannel ?: playingChannel)?.let { programmeInfo = ProgramActionData(it, program) }
+                    },
                     onDismiss = {
                         fullscreenGuideOpen = false
                         if (guideOpenedFromQuickZap) {
@@ -5299,88 +5801,136 @@ fun LiveTvScreen(
             )
         }
 
-        if (!searchOpen && isFullScreen && subtitlePickerOpen) {
-            LiveTrackPickerOverlay(
-                title = stringResource(R.string.live_subtitles),
-                icon = Icons.Filled.Subtitles,
-                channelName = playingChannel?.name.orEmpty(),
-                options = withAiSubtitlesOption(
-                    liveSubtitleOptions(liveTracks, stringResource(R.string.live_subtitles_off)),
-                    offLabel = stringResource(R.string.live_subtitles_off),
-                    aiLabel = stringResource(R.string.live_ai_subtitles),
-                    aiAvailable = liveAiSubsSettings.enabled,
-                    aiSelected = liveAiSubsOn,
-                ),
-                onDismiss = {
-                    subtitlePickerOpen = false
-                    returnToHudControls()
-                },
-                onPick = { key ->
-                    if (key == LIVE_SUBTITLES_AI) {
-                        // AI subtitles replace the stream's own (which keep feeding them, hidden);
-                        // remembered per channel.
-                        playingChannelId?.let {
-                            liveAiSubsChoices[it] = true
-                            liveSubtitleChoices.remove(it)
+        // Own composable lambda: keeps LiveTvScreen() under the JVM 64 KB method limit.
+        LiveTvRenderBoundary(liveGroupNames) {
+            if (!searchOpen && isFullScreen && subtitlePickerOpen) {
+                LiveTrackPickerOverlay(
+                    title = stringResource(R.string.live_subtitles),
+                    icon = Icons.Filled.Subtitles,
+                    channelName = playingChannel?.name.orEmpty(),
+                    options = withAiSubtitlesOption(
+                        liveSubtitleOptions(liveTracks, stringResource(R.string.live_subtitles_off)),
+                        offLabel = stringResource(R.string.live_subtitles_off),
+                        aiLabel = stringResource(R.string.live_ai_subtitles),
+                        aiAvailable = liveAiSubsSettings.enabled,
+                        aiSelected = liveAiSubsOn,
+                    ),
+                    onDismiss = {
+                        subtitlePickerOpen = false
+                        returnToHudControls()
+                    },
+                    onPick = { key ->
+                        if (key == LIVE_SUBTITLES_AI) {
+                            // AI subtitles replace the stream's own (which keep feeding them, hidden);
+                            // remembered per channel.
+                            playingChannelId?.let {
+                                liveAiSubsChoices[it] = true
+                                liveSubtitleChoices.remove(it)
+                            }
+                        } else {
+                            playingChannelId?.let {
+                                liveAiSubsChoices[it] = false
+                                liveSubtitleChoices[it] = key
+                            }
+                            applyLiveSubtitleChoice(exoPlayer, key)
                         }
-                    } else {
-                        playingChannelId?.let {
-                            liveAiSubsChoices[it] = false
-                            liveSubtitleChoices[it] = key
+                    },
+                )
+            }
+
+            if (!searchOpen && isFullScreen && audioPickerOpen) {
+                LiveTrackPickerOverlay(
+                    title = stringResource(R.string.live_audio),
+                    icon = Icons.Filled.Audiotrack,
+                    channelName = playingChannel?.name.orEmpty(),
+                    options = liveAudioOptions(liveTracks),
+                    onDismiss = {
+                        audioPickerOpen = false
+                        returnToHudControls()
+                    },
+                    onPick = { key ->
+                        playingChannelId?.let { liveAudioChoices[it] = key }
+                        LivePlayerPrefs.saveAudioChoices(context, liveAudioChoices.toMap())
+                        applyLiveAudioChoice(exoPlayer, key)
+                    },
+                )
+            }
+
+            if (!searchOpen) {
+                FullscreenSourcesOverlay(
+                    visible = isFullScreen && sourcesChannel != null,
+                    isLoading = sourcesLoading,
+                    failed = sourcesFailed,
+                    currentChannel = sourcesChannel,
+                    variants = sourcesVariants,
+                    sourceNames = if (providerFilters.size > 2) providerFilters.associate { it.id to it.label } else emptyMap(),
+                    onPick = { variant ->
+                        sourcesChannel = null
+                        if (variant.id != playingChannelId) {
+                            retainedPlayingChannel = variant
+                            playingChannelId = variant.id
+                            epgPrefetchAnchorId = variant.id
+                            playingCatchupProgram = null
+                            catchupPlaybackOffsetMs = 0L
                         }
-                        applyLiveSubtitleChoice(exoPlayer, key)
+                        hudPokeSignal++
+                    },
+                    onDismiss = {
+                        sourcesChannel = null
+                        hudPokeSignal++
                     }
-                },
-            )
-        }
+                )
+                val pickerChannel = variantPickerChannel
+                VariantPickerOverlay(
+                    channel = pickerChannel,
+                    variants = pickerChannel?.let { variantGroups[variantGroupKey(it)] }.orEmpty(),
+                    onDismiss = { variantPickerChannel = null },
+                    onPick = { playVariant(it) },
+                )
+            }
 
-        if (!searchOpen && isFullScreen && audioPickerOpen) {
-            LiveTrackPickerOverlay(
-                title = stringResource(R.string.live_audio),
-                icon = Icons.Filled.Audiotrack,
-                channelName = playingChannel?.name.orEmpty(),
-                options = liveAudioOptions(liveTracks),
-                onDismiss = {
-                    audioPickerOpen = false
-                    returnToHudControls()
-                },
-                onPick = { key ->
-                    playingChannelId?.let { liveAudioChoices[it] = key }
-                    applyLiveAudioChoice(exoPlayer, key)
-                },
-            )
-        }
-
-        if (!searchOpen) {
-            FullscreenSourcesOverlay(
-                visible = isFullScreen && sourcesChannel != null,
-                isLoading = sourcesLoading,
-                failed = sourcesFailed,
-                currentChannel = sourcesChannel,
-                variants = sourcesVariants,
-                onPick = { variant ->
-                    sourcesChannel = null
-                    if (variant.id != playingChannelId) {
-                        retainedPlayingChannel = variant
-                        playingChannelId = variant.id
-                        epgPrefetchAnchorId = variant.id
-                        playingCatchupProgram = null
-                        catchupPlaybackOffsetMs = 0L
-                    }
-                    hudPokeSignal++
-                },
-                onDismiss = {
-                    sourcesChannel = null
-                    hudPokeSignal++
+            guideFixChannel?.let { channel ->
+                val allChannels = visibleEnrichedState.value.all
+                val sourceNames = remember(state.config) {
+                    state.config.playlists.associate { it.id to it.name } +
+                        state.config.stalkerPortals.associate { it.id to it.name.ifBlank { it.id } }
                 }
-            )
-            val pickerChannel = variantPickerChannel
-            VariantPickerOverlay(
-                channel = pickerChannel,
-                variants = pickerChannel?.let { variantGroups[variantGroupKey(it)] }.orEmpty(),
-                onDismiss = { variantPickerChannel = null },
-                onPick = { playVariant(it) },
-            )
+                // Read once per opening: what is on now is a hint, and following every guide
+                // update would re-rank a list the user is moving through.
+                val candidates = remember(channel.id, allChannels) {
+                    val nowMs = System.currentTimeMillis()
+                    allChannels.asSequence()
+                        .filter { it.id != channel.id }
+                        .map { candidate ->
+                            GuideSourceOption(
+                                channelId = candidate.id,
+                                name = candidate.name,
+                                playlistName = sourceNames[com.arflix.tv.data.repository.guidePlaylistIdOf(candidate.id)],
+                                nowTitle = actionGuideNowNext[candidate.id]?.atTime(nowMs)?.now?.title,
+                            )
+                        }
+                        .toList()
+                }
+                val currentSource = guideFixes.sources[channel.id]
+                val guideChannelId = guideFixes.guideChannelOf(channel.id)
+                val offsetPlaylistId = com.arflix.tv.data.repository.guidePlaylistIdOf(guideChannelId ?: channel.id)
+                GuideFixDialog(
+                    channelName = channel.name,
+                    currentSourceId = currentSource,
+                    currentSourceName = currentSource?.let { id -> allChannels.firstOrNull { it.id == id }?.name },
+                    offsetPlaylistName = sourceNames[offsetPlaylistId]?.takeIf { guideChannelId != null },
+                    offsetMinutes = guideFixes.offsetMinutes[offsetPlaylistId] ?: 0,
+                    candidates = candidates,
+                    onPickSource = { sourceId ->
+                        guideFixChannel = null
+                        viewModel.setGuideSource(channel.id, sourceId)
+                    },
+                    onOffsetChange = { minutes ->
+                        viewModel.setGuideOffset(offsetPlaylistId, minutes)
+                    },
+                    onDismiss = { guideFixChannel = null },
+                )
+            }
         }
 
         channelMenu?.let { menu ->
@@ -5419,6 +5969,51 @@ fun LiveTvScreen(
             )
         }
 
+        LaunchedEffect(isFullScreen) {
+            if (!isFullScreen && multiviewReturnPending) {
+                multiviewReturnPending = false
+                if (multiviewTiles.isNotEmpty()) multiviewOpen = true
+            }
+        }
+        if (multiviewOpen && !isFullScreen) {
+            val multiviewGuide = rememberUpdatedState(effectiveGuideNowNext)
+            val multiviewCatalog = if (sportsSelected) null else remember(state.snapshot.favoriteChannels, allDisplayChannels, filteredChannels) {
+                MultiviewChannelCatalog(allDisplayChannels, state.snapshot.favoriteChannels, filteredChannels,
+                    nowTitle = { id -> multiviewGuide.value[id]?.atTime(System.currentTimeMillis())?.now?.title })
+            }
+            val multiviewCandidates = remember(sportsSelected, sportsDisplayEvents, sportsChannelMemory, guideClockMillis) {
+                if (!sportsSelected) emptyList()
+                else sportsDisplayEvents.filter { it.isOnAir(guideClockMillis) }.mapNotNull { event ->
+                    val channels = (event.availableChannels(guideClockMillis) + event.possibleChannels)
+                        .distinctBy { it.id }.withRememberedFirst(sportsChannelMemory, event.channelMemoryKeys())
+                    multiviewTileFor(event, channels)
+                }
+            }
+            MultiviewOverlay(
+                tiles = multiviewTiles,
+                capacity = multiviewCapacity,
+                candidates = multiviewCandidates,
+                resolve = { channel -> viewModel.resolvePlayableStreamUrl(channel) },
+                policyFor = viewModel.iptvRepository::streamPolicyFor,
+                onAdd = { tile -> (multiviewTiles.adding(tile, multiviewCapacity) as? MultiviewAddResult.Added)?.let { multiviewTiles = it.tiles } },
+                onReplace = { index, tile ->
+                    multiviewTiles = multiviewTiles.mapIndexed { i, old -> if (i == index) tile else old }.distinctBy { it.key }
+                },
+                onRemove = { index ->
+                    multiviewTiles = multiviewTiles.filterIndexed { i, _ -> i != index }
+                    if (multiviewTiles.isEmpty()) multiviewOpen = false
+                },
+                onFullscreen = { tile ->
+                    multiviewOpen = false
+                    multiviewReturnPending = true
+                    playLiveFullscreen(tile.channel.enrich(0))
+                },
+                onClose = { multiviewOpen = false },
+                channelCatalog = multiviewCatalog,
+            )
+        }
+        if (recordingsOpen) RecordingsDialog(onDismiss = { recordingsOpen = false })
+
         PlaybackDiagnosticBanner(
             diagnostic = playbackDiagnostic,
             modifier = Modifier
@@ -5426,8 +6021,9 @@ fun LiveTvScreen(
                 .padding(bottom = if (isFullScreen) 72.dp else 24.dp),
         )
 
-        EpgWarningBanner(
-            warning = currentUiState.epgWarning,
+        LiveSourceWarningBanner(
+            epgWarning = currentUiState.epgWarning,
+            unreachableSources = viewModel.iptvRepository.unreachableSources,
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = contentTopPadding + 12.dp),
@@ -5448,150 +6044,183 @@ fun LiveTvScreen(
             }
         }
 
-        val actionData = programActionDialog
-        if (actionData != null) {
-            val program = actionData.program
-            val channel = actionData.channel
-            val isNow = program.isLive(guideClockMillis)
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { programActionDialog = null },
-                title = {
-                    androidx.tv.material3.Text(
-                        text = program.title,
-                        style = ArflixTypography.cardTitle,
-                        color = Color.White,
-                        maxLines = 2,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Own composable lambda: keeps LiveTvScreen() under the JVM 64 KB method limit.
+        LiveTvRenderBoundary(liveGroupNames) {
+            val actionData = programActionDialog
+            if (actionData != null) {
+                val program = actionData.program
+                val channel = actionData.channel
+                val isNow = program.isLive(guideClockMillis)
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { programActionDialog = null },
+                    title = {
                         androidx.tv.material3.Text(
-                            text = channel.name,
-                            style = ArflixTypography.caption,
-                            color = TextSecondary,
+                            text = program.title,
+                            style = ArflixTypography.cardTitle,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         )
-                        androidx.tv.material3.Text(
-                            text = "${formatClock(program.startUtcMillis)} - ${formatClock(program.endUtcMillis)}",
-                            style = ArflixTypography.body,
-                            color = TextSecondary,
-                        )
-                        if (isNow) {
-                            Badge(stringResource(R.string.live_badge_live), Color.White, LiveColors.LiveRed)
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            androidx.tv.material3.Text(
+                                text = channel.name,
+                                style = ArflixTypography.caption,
+                                color = TextSecondary,
+                            )
+                            androidx.tv.material3.Text(
+                                text = "${formatClock(program.startUtcMillis)} - ${formatClock(program.endUtcMillis)}",
+                                style = ArflixTypography.body,
+                                color = TextSecondary,
+                            )
+                            if (isNow) {
+                                Badge(stringResource(R.string.live_badge_live), Color.White, LiveColors.LiveRed)
+                            }
                         }
-                    }
-                },
-                confirmButton = {
-                    val vodMatch = programActionVodMatch
-                    if (vodMatch != null) {
+                    },
+                    confirmButton = {
+                        val vodMatch = programActionVodMatch
+                        if (vodMatch != null) {
+                            androidx.compose.material3.TextButton(
+                                onClick = {
+                                    invalidateProgramActionLookup()
+                                    onNavigateToDetails(vodMatch.mediaType, vodMatch.id)
+                                },
+                            ) {
+                                androidx.tv.material3.Text(
+                                    text = stringResource(R.string.epg_search_sources),
+                                    style = ArflixTypography.button,
+                                    color = Pink,
+                                )
+                            }
+                        }
+                    },
+                    dismissButton = {
                         androidx.compose.material3.TextButton(
                             onClick = {
-                                invalidateProgramActionLookup()
-                                onNavigateToDetails(vodMatch.mediaType, vodMatch.id)
+                                programActionDialog = null
+                                when (epgDialogWatchLiveAction()) {
+                                    EpgInteractionAction.PlayLiveFullscreen -> playLiveFullscreen(channel)
+                                    else -> Unit
+                                }
                             },
                         ) {
                             androidx.tv.material3.Text(
-                                text = stringResource(R.string.epg_search_sources),
+                                text = stringResource(R.string.epg_watch_live),
                                 style = ArflixTypography.button,
+                                color = Color.White,
+                            )
+                        }
+                    },
+                    containerColor = BackgroundElevated,
+                    tonalElevation = 8.dp,
+                )
+            }
+
+            val infoData = programmeInfo
+            if (infoData != null) {
+                val infoProgram = infoData.program
+                val infoChannel = infoData.channel
+                val reminderId = programmeReminderId(infoChannel.id, infoProgram)
+                val reminded = sportsReminders.any { it.eventId == reminderId && !it.dismissed }
+                ProgrammeInfoDialog(
+                    channelName = infoChannel.name,
+                    program = infoProgram,
+                    nowMillis = guideClockMillis,
+                    timeRange = "${formatClock(infoProgram.startUtcMillis)} - ${formatClock(infoProgram.endUtcMillis)}",
+                    reminded = reminded,
+                    canRemind = infoProgram.startUtcMillis > guideClockMillis,
+                    onToggleReminder = {
+                        val reminder = programmeReminder(listOf(infoChannel.id), infoProgram)
+                        if (reminder != null) {
+                            coroutineScope.launch {
+                                viewModel.sportsPreferences.updateReminders { it.withProgrammeReminder(reminder, !reminded) }
+                            }
+                        }
+                        programmeInfo = null
+                    },
+                    onWatchChannel = {
+                        programmeInfo = null
+                        playLiveFullscreen(infoChannel)
+                    },
+                    onDismiss = { programmeInfo = null },
+                )
+            }
+
+            val lockedAction = pendingLockedGroupAction
+            if (lockedAction != null) {
+                PinEntryDialog(
+                    title = stringResource(R.string.live_group_enter_pin),
+                    onPinConfirmed = { enteredPin ->
+                        if (PinUtil.verifyPin(enteredPin, currentProfile?.pin)) {
+                            pendingLockedGroupAction = null
+                            lockedGroupPinError = ""
+                            when (lockedAction) {
+                                is LockedGroupPinAction.OpenCategory -> {
+                                    unlockedGroupKeys = unlockedGroupKeys + lockedAction.groupKey
+                                    enterSelectedCategory(lockedAction.categoryId)
+                                }
+                                is LockedGroupPinAction.ToggleLock -> {
+                                    val key = PlaylistGroupKey.build(lockedAction.playlistId, lockedAction.groupName)
+                                    unlockedGroupKeys = unlockedGroupKeys - key
+                                    viewModel.toggleLockedGroup(lockedAction.playlistId, lockedAction.groupName)
+                                }
+                            }
+                        } else {
+                            lockedGroupPinError = context.getString(R.string.live_group_pin_incorrect)
+                        }
+                    },
+                    onDismiss = {
+                        pendingLockedGroupAction = null
+                        lockedGroupPinError = ""
+                    },
+                    pinError = lockedGroupPinError,
+                )
+            }
+
+                if (showMissingProfilePinDialog) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showMissingProfilePinDialog = false },
+                    title = {
+                        androidx.tv.material3.Text(
+                            text = stringResource(R.string.live_group_pin_required_title),
+                            color = Color.White,
+                        )
+                    },
+                    text = {
+                        androidx.tv.material3.Text(
+                            text = stringResource(R.string.live_group_pin_required_message),
+                            color = TextSecondary,
+                        )
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                showMissingProfilePinDialog = false
+                                onNavigateToSettings()
+                            },
+                        ) {
+                            androidx.tv.material3.Text(
+                                text = stringResource(R.string.settings),
                                 color = Pink,
                             )
                         }
-                    }
-                },
-                dismissButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = {
-                            programActionDialog = null
-                            when (epgDialogWatchLiveAction()) {
-                                EpgInteractionAction.PlayLiveFullscreen -> playLiveFullscreen(channel)
-                                else -> Unit
-                            }
-                        },
-                    ) {
-                        androidx.tv.material3.Text(
-                            text = stringResource(R.string.epg_watch_live),
-                            style = ArflixTypography.button,
-                            color = Color.White,
-                        )
-                    }
-                },
-                containerColor = BackgroundElevated,
-                tonalElevation = 8.dp,
-            )
-        }
-
-        val lockedAction = pendingLockedGroupAction
-        if (lockedAction != null) {
-            PinEntryDialog(
-                title = stringResource(R.string.live_group_enter_pin),
-                onPinConfirmed = { enteredPin ->
-                    if (PinUtil.verifyPin(enteredPin, currentProfile?.pin)) {
-                        pendingLockedGroupAction = null
-                        lockedGroupPinError = ""
-                        when (lockedAction) {
-                            is LockedGroupPinAction.OpenCategory -> {
-                                unlockedGroupKeys = unlockedGroupKeys + lockedAction.groupKey
-                                enterSelectedCategory(lockedAction.categoryId)
-                            }
-                            is LockedGroupPinAction.ToggleLock -> {
-                                val key = PlaylistGroupKey.build(lockedAction.playlistId, lockedAction.groupName)
-                                unlockedGroupKeys = unlockedGroupKeys - key
-                                viewModel.toggleLockedGroup(lockedAction.playlistId, lockedAction.groupName)
-                            }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { showMissingProfilePinDialog = false },
+                        ) {
+                            androidx.tv.material3.Text(
+                                text = stringResource(R.string.cancel),
+                                color = TextSecondary,
+                            )
                         }
-                    } else {
-                        lockedGroupPinError = context.getString(R.string.live_group_pin_incorrect)
-                    }
-                },
-                onDismiss = {
-                    pendingLockedGroupAction = null
-                    lockedGroupPinError = ""
-                },
-                pinError = lockedGroupPinError,
-            )
+                    },
+                    containerColor = BackgroundElevated,
+                )
+                }
         }
-
-            if (showMissingProfilePinDialog) {
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { showMissingProfilePinDialog = false },
-                title = {
-                    androidx.tv.material3.Text(
-                        text = stringResource(R.string.live_group_pin_required_title),
-                        color = Color.White,
-                    )
-                },
-                text = {
-                    androidx.tv.material3.Text(
-                        text = stringResource(R.string.live_group_pin_required_message),
-                        color = TextSecondary,
-                    )
-                },
-                confirmButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = {
-                            showMissingProfilePinDialog = false
-                            onNavigateToSettings()
-                        },
-                    ) {
-                        androidx.tv.material3.Text(
-                            text = stringResource(R.string.settings),
-                            color = Pink,
-                        )
-                    }
-                },
-                dismissButton = {
-                    androidx.compose.material3.TextButton(
-                        onClick = { showMissingProfilePinDialog = false },
-                    ) {
-                        androidx.tv.material3.Text(
-                            text = stringResource(R.string.cancel),
-                            color = TextSecondary,
-                        )
-                    }
-                },
-                containerColor = BackgroundElevated,
-            )
-            }
         }
     }
 }
@@ -5639,8 +6268,8 @@ private val IptvGroupWhitespaceRegex = Regex("""\s+""")
 private fun looseIptvGroupKey(group: String?): String {
     return group.orEmpty()
         .trim()
-        .replace(IptvGroupPipeSpacingRegex, "|")
-        .replace(IptvGroupWhitespaceRegex, " ")
+        .replaceLiteral(IptvGroupPipeSpacingRegex, "|")
+        .replaceLiteral(IptvGroupWhitespaceRegex, " ")
         .lowercase()
 }
 
@@ -5750,7 +6379,9 @@ fun FullscreenSourcesOverlay(
     currentChannel: EnrichedChannel?,
     variants: List<EnrichedChannel>,
     onPick: (EnrichedChannel) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** Source (playlist/portal) id to name, when there is more than one source. */
+    sourceNames: Map<String, String> = emptyMap(),
 ) {
     val transition = remember { MutableTransitionState(false) }
     transition.targetState = visible
@@ -5770,14 +6401,21 @@ fun FullscreenSourcesOverlay(
         }
     }
 
+    var targetFocused by remember(targetKey) { mutableStateOf(false) }
     LaunchedEffect(firstFocus, targetPlaced, touchDevice, visible) {
         if (visible && !touchDevice && targetPlaced) {
-            withFrameNanos { }
-            runCatching { firstFocus.requestFocus() }
+            // The dialog window can take a few frames to gain focus; retry until it sticks.
+            repeat(20) {
+                if (targetFocused) return@LaunchedEffect
+                withFrameNanos { }
+                runCatching { firstFocus.requestFocus() }
+                kotlinx.coroutines.delay(50)
+            }
         }
     }
 
     val initialFocus = Modifier.focusRequester(firstFocus)
+        .onFocusChanged { if (it.hasFocus) targetFocused = true }
         .onGloballyPositioned { if (it.isAttached) targetPlaced = true }
 
     // Keep the player's remote handlers in a different focus window (D-Pad Case)
@@ -5843,7 +6481,7 @@ fun FullscreenSourcesOverlay(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth().weight(1f)
                         ) {
-                            items(variants, key = { it.id }) { variant ->
+                            items(variants, key = { it.id }, contentType = { "LiveTvScreen.variants" }) { variant ->
                                 val isSelected = variant.id == currentChannel?.id
                                 var isFocused by remember { mutableStateOf(false) }
 
@@ -5891,8 +6529,11 @@ fun FullscreenSourcesOverlay(
 
                                         val groupName = variant.source.group.takeIf { it.isNotBlank() }
                                             ?: stringResource(R.string.live_cat_ungrouped)
+                                        // Which source this copy comes from, so the user can see
+                                        // and pick the provider (issue #1058).
+                                        val sourceName = sourceNames[channelPlaylistId(variant.id)]?.takeIf { it.isNotBlank() }
                                         androidx.tv.material3.Text(
-                                            text = groupName,
+                                            text = if (sourceName != null) "$sourceName · $groupName" else groupName,
                                             color = if (isFocused) Color(0xFF616161) else Color(0xFF9E9E9E),
                                             fontSize = 12.sp,
                                             maxLines = 1,
@@ -5905,17 +6546,328 @@ fun FullscreenSourcesOverlay(
                     }
 
                     // Invisible or “Cancel” button to capture focus if the list is empty
-                    androidx.compose.material3.TextButton(
+                    PlayerChipButton(
+                        icon = Icons.Filled.Close,
+                        label = stringResource(android.R.string.cancel),
                         onClick = onDismiss,
-                        modifier = if (!hasAlternatives) initialFocus else Modifier.padding(top = 16.dp),
-                    ) {
-                        androidx.tv.material3.Text(
-                            text = stringResource(android.R.string.cancel),
-                            color = Color(0xFF9E9E9E)
-                        )
-                    }
+                        modifier = Modifier.padding(top = 16.dp).then(if (!hasAlternatives) initialFocus else Modifier),
+                    )
                 }
             }
         }
     }
+}
+
+private fun buildLiveIptvHttpClient(playbackConnections: com.arflix.tv.network.IptvPlaybackConnections): OkHttpClient =
+    OkHttpClient.Builder()
+        .addInterceptor(playbackConnections)
+        .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(true)
+        .addInterceptor(IptvProviderRequestGuard.shared.preflightInterceptor(playback = true))
+        .addNetworkInterceptor(IptvProviderRequestGuard.shared.playbackInterceptor())
+        .dns(OkHttpProvider.dns)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        // An idle live socket should fail, not freeze startup for five minutes.
+        // No total call timeout: healthy continuous streams may run indefinitely.
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+private fun liveBaseRequestHeaders(): Map<String, String> = mapOf(
+    "Accept" to "*/*",
+    "Accept-Encoding" to "identity",
+    "User-Agent" to OkHttpProvider.userAgentOr(IptvPlaybackUserAgent),
+    "Connection" to "keep-alive"
+)
+
+private fun buildLiveDataSourceFactory(client: OkHttpClient, headers: Map<String, String>): OkHttpDataSource.Factory =
+    OkHttpDataSource.Factory(client)
+        .setUserAgent(OkHttpProvider.userAgentOr(IptvPlaybackUserAgent))
+        .setDefaultRequestProperties(headers)
+
+private fun buildLiveMediaSourceFactory(context: Context, dataSourceFactory: OkHttpDataSource.Factory): DefaultMediaSourceFactory =
+    DefaultMediaSourceFactory(context, iptvExtractorsFactory())
+        .setDataSourceFactory(dataSourceFactory)
+        .setLoadErrorHandlingPolicy(IptvLoadErrorHandlingPolicy())
+
+private fun liveBufferProfileFor(context: Context) = run {
+    val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    buildLiveTvBufferProfile(
+        memoryClassMb = activityManager?.memoryClass ?: 384,
+        isLowRamDevice = activityManager?.isLowRamDevice == true
+    ).withSize(
+        com.arflix.tv.ui.screens.player.PlaybackBufferPrefs.live(context).value,
+        com.arflix.tv.ui.screens.player.runtimeHeapMb(),
+    )
+}
+
+private fun buildLiveLoadControl(profile: LiveTvBufferProfile): SubtitleLookaheadLoadControl {
+    val loadControl = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            profile.minBufferMs,
+            profile.maxBufferMs,
+            profile.bufferForPlaybackMs,
+            profile.bufferForPlaybackAfterRebufferMs
+        )
+        .setTargetBufferBytes(profile.targetBufferBytes)
+        // MUST be false: with time-prioritised thresholds ExoPlayer keeps buffering
+        // toward maxBufferMs even past targetBufferBytes. Buffer chunks live on the
+        // Java heap, so a 4K live stream could allocate hundreds of MB — pinning the
+        // 384MB-capped heap at 0% free. That caused OOM crashes while navigating the
+        // Live TV page AND the heavy initial buffering (bandwidth burned prefetching
+        // minutes of stream while GC stalls starved the player).
+        .setPrioritizeTimeOverSizeThresholds(false)
+        .setBackBuffer(profile.backBufferMs, true)
+        .build()
+    // Holds playback back so AI subtitles get audio ahead of time; a no-op until asked to.
+    return SubtitleLookaheadLoadControl(loadControl)
+}
+
+private fun buildLiveExoPlayer(
+    context: Context,
+    mediaSourceFactory: DefaultMediaSourceFactory,
+    loadControl: androidx.media3.exoplayer.LoadControl,
+): ExoPlayer = ExoPlayer.Builder(context)
+    .setMediaSourceFactory(mediaSourceFactory)
+    .setLoadControl(loadControl)
+    // A live stream whose buffer stops moving while buffering raises an error after
+    // this long, which the retry below recovers, instead of a spinner for ten minutes.
+    .setStuckBufferingDetectionTimeoutMs(LIVE_STUCK_BUFFERING_TIMEOUT_MS)
+    // Same recovery when the picture and sound freeze while the player still says it plays.
+    .setStuckPlayingDetectionTimeoutMs(LIVE_STUCK_PLAYING_TIMEOUT_MS)
+    .build().apply {
+        playWhenReady = true
+        videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+    }
+
+/** Timing marks (logcat LiveTvPerf): opening Live TV until the guide is drawn, and each zap. */
+@Composable
+private fun LiveTvPerfMarks(channelCount: Int, hasEpg: Boolean, playingChannelId: String?) {
+    LaunchedEffect(Unit) { LiveTvPerf.screenEntered() }
+    val hasChannels = channelCount > 0
+    LaunchedEffect(hasChannels) {
+        if (!hasChannels) return@LaunchedEffect
+        LiveTvPerf.channelsReady(channelCount)
+        withFrameNanos { }
+        LiveTvPerf.guidePainted()
+    }
+    val epgReady = hasChannels && hasEpg
+    LaunchedEffect(epgReady) {
+        if (!epgReady) return@LaunchedEffect
+        withFrameNanos { }
+        LiveTvPerf.epgPainted()
+    }
+    LaunchedEffect(playingChannelId) { if (playingChannelId != null) LiveTvPerf.zapStarted(playingChannelId) }
+}
+
+/** The phone's group list: the chosen provider's groups, hidden ones removed, in the user's order. */
+internal fun liveMobileGroupList(
+    tree: LiveCategoryTree,
+    playlistCategorySections: List<PlaylistCategorySection>,
+    hiddenGroupSet: Set<String>,
+    groupOrder: List<String>,
+    selectedProviderId: String,
+): List<LiveCategory> {
+    val rawGroups = if (playlistCategorySections.isNotEmpty()) {
+        if (selectedProviderId != "all") {
+            val targetId = selectedProviderId.removePrefix("source:")
+            playlistCategorySections
+                .filter { it.id == selectedProviderId || it.id == targetId || it.id == "source:$selectedProviderId" }
+                .flatMap { it.categories }
+        } else {
+            playlistCategorySections.flatMap { it.categories }
+        }
+    } else {
+        val base = if (selectedProviderId != "all") {
+            val targetId = selectedProviderId.removePrefix("source:")
+            tree.global.categories.filter {
+                it.playlistId == selectedProviderId || it.playlistId == targetId
+            }
+        } else {
+            tree.global.categories.ifEmpty {
+                tree.countries.categories
+            }
+        }
+        base
+    }
+
+    val hiddenCategoryIds = tree.hidden.categories.mapTo(HashSet()) { it.id }
+
+    val filtered = visibleMobileGroups(rawGroups, hiddenCategoryIds, hiddenGroupSet)
+
+    return if (groupOrder.isEmpty()) {
+        filtered
+    } else {
+        val orderMap = groupOrder.asSequence()
+            .flatMap { rawOrder ->
+                val trimmed = rawOrder.trim()
+                val gName = com.arflix.tv.data.model.PlaylistGroupKey(trimmed).groupName
+                sequenceOf(trimmed, playlistGroupLabel(gName))
+            }
+            .distinct()
+            .withIndex()
+            .associate { (index, key) -> key to index }
+
+        filtered.sortedWith(
+            compareBy<LiveCategory> { category ->
+                val groupName = category.playlistGroupName ?: category.label
+                val playlistId = category.playlistId.orEmpty()
+                val compositeKey = if (playlistId.isNotBlank()) {
+                    com.arflix.tv.data.model.PlaylistGroupKey.build(playlistId, groupName)
+                } else null
+
+                val label = playlistGroupLabel(groupName)
+                (compositeKey?.let { orderMap[it] })
+                    ?: orderMap[label]
+                    ?: orderMap[category.label]
+                    ?: Int.MAX_VALUE
+            }
+        )
+    }
+}
+
+internal fun liveSelectedCategoryTotalCount(
+    tree: LiveCategoryTree,
+    selectedCategoryId: String,
+    filteredCount: Int,
+    lastKnownPagedTotal: Int,
+    selectedProviderId: String,
+    providerFilters: List<TvProviderFilter>,
+    mergedCopyCount: Int,
+): Int = when {
+    selectedCategoryId == "fav" || selectedCategoryId == "recent" -> filteredCount
+    selectedCategoryId == "all" -> {
+        val provCount = if (selectedProviderId != "all") {
+            providerFilters.firstOrNull { it.id == selectedProviderId || it.id == selectedProviderId.removePrefix("source:") }?.count
+        } else null
+        provCount ?: (lastKnownPagedTotal.takeIf { it > 0 }
+            ?: tree.countForCategory("all"))
+                ?.let { (it - mergedCopyCount).coerceAtLeast(filteredCount) }
+            ?: filteredCount
+    }
+    else -> tree.countForCategory(selectedCategoryId)
+        ?.takeIf { it > 0 }
+        ?: filteredCount
+}
+
+/** Which channels' guide to fetch first: favourites, then the rows around the selected one. */
+internal fun liveEpgPrefetchIds(
+    guideChannels: List<EnrichedChannel>,
+    selectedCategoryId: String,
+    epgAnchorChannelId: String?,
+    selectedDisplayChannelId: String?,
+    playingChannelId: String?,
+    focusedChannelId: String?,
+    favSet: Set<String>,
+    filteredChannels: List<EnrichedChannel>,
+    filteredChannelIndexById: Map<String, Int>,
+    visibleChannelsById: Map<String, EnrichedChannel>,
+    normalizedGuideStart: Int,
+    shouldWindowGuide: Boolean,
+): List<String> {
+    val maxPrefetch = if (selectedCategoryId == "all") 96 else 180
+    val visibleFirstRows = if (selectedCategoryId == "all") GuideVisibleFirstRowsAllChannels else GuideVisibleFirstRows
+    val selectedSeedChannelId = epgAnchorChannelId ?: selectedDisplayChannelId ?: focusedChannelId ?: playingChannelId
+    val anchorAbsoluteIndex = selectedSeedChannelId?.let(filteredChannelIndexById::get)
+        ?: normalizedGuideStart
+    val anchorWindowIndex = if (!shouldWindowGuide) {
+        anchorAbsoluteIndex.takeIf { it in guideChannels.indices } ?: 0
+    } else {
+        (anchorAbsoluteIndex - normalizedGuideStart)
+            .takeIf { it in guideChannels.indices }
+            ?: 0
+    }
+    return buildList<String> {
+        fun addChannel(channel: EnrichedChannel?) {
+            val id = channel?.id ?: return
+            if (!contains(id)) add(id)
+        }
+        fun addGuideFirst(index: Int) {
+            val channel = guideChannels.getOrNull(index) ?: return
+            if (channel.hasGuideIdentity()) addChannel(channel)
+        }
+
+        // Favorites are the user's explicit fast-start set. They should get
+        // guide priority even when the current category is "All" or a large
+        // provider group where favorites were prepended into the first window.
+        filteredChannels
+            .asSequence()
+            .filter { it.id in favSet }
+            .filter { it.id in visibleChannelsById }
+            .take(24)
+            .forEach(::addChannel)
+
+        // First paint must target the selected/focused row plus the rows visible
+        // below it. These may lack tvg-id but still have an Xtream stream
+        // id that can return direct short/full EPG data.
+        addChannel(selectedSeedChannelId?.let(visibleChannelsById::get))
+        addChannel(guideChannels.getOrNull(anchorWindowIndex))
+        var nearIndex = anchorWindowIndex + 1
+        var nearCount = 0
+        while (nearIndex < guideChannels.size && nearCount < visibleFirstRows && size < maxPrefetch) {
+            addChannel(guideChannels[nearIndex])
+            nearIndex++
+            nearCount++
+        }
+        var nearBackIndex = anchorWindowIndex - 1
+        var nearBackCount = 0
+        while (nearBackIndex >= 0 && nearBackCount < 8 && size < maxPrefetch) {
+            addChannel(guideChannels[nearBackIndex])
+            nearBackIndex--
+            nearBackCount++
+        }
+
+        var index = anchorWindowIndex + 1
+        while (index < guideChannels.size && size < maxPrefetch) {
+            addGuideFirst(index)
+            index++
+        }
+        var backIndex = anchorWindowIndex - 1
+        var backCount = 0
+        while (backIndex >= 0 && backCount < 24 && size < maxPrefetch) {
+            addGuideFirst(backIndex)
+            backIndex--
+            backCount++
+        }
+        index = 0
+        while (index < guideChannels.size && size < maxPrefetch) {
+            addGuideFirst(index)
+            index++
+        }
+        index = 0
+        while (index < guideChannels.size && size < maxPrefetch) {
+            val channel = guideChannels[index]
+            if (!channel.hasGuideIdentity()) {
+                addChannel(channel)
+            }
+            index++
+        }
+    }
+}
+
+/** The rows the guide composes: all of them, or the window around the selection in a big group. */
+internal fun liveGuideWindow(filteredChannels: List<EnrichedChannel>, shouldWindowGuide: Boolean, windowStart: Int, windowEnd: Int): List<EnrichedChannel> {
+    if (!shouldWindowGuide) return filteredChannels
+    val total = filteredChannels.size
+    val start = windowStart.coerceIn(0, total)
+    val end = windowEnd.coerceIn(start, total)
+    return if (start >= end) emptyList() else filteredChannels.subList(start, end).toList()
+}
+
+internal fun liveVisibleChannelsById(base: Map<String, EnrichedChannel>, filteredChannels: List<EnrichedChannel>): Map<String, EnrichedChannel> {
+    if (filteredChannels.all { it.id in base }) return base
+    return LinkedHashMap<String, EnrichedChannel>(base.size + filteredChannels.size).apply {
+        putAll(base)
+        filteredChannels.forEach { channel -> put(channel.id, channel) }
+    }
+}
+
+internal fun liveGuideIdentityKeys(channels: List<EnrichedChannel>) = channels.associate { channel ->
+    channel.id to guideIdentityKeys(
+        channel.source.epgId,
+        channel.source.tvgName,
+        channel.source.rawTitle,
+        channel.name,
+    )
 }

@@ -257,7 +257,7 @@ class CatalogRepository @Inject constructor(
         return PartnerCatalogs.overlay(getPersonalCatalogs(), managedDelivery())
     }
 
-    suspend fun getPersonalCatalogs(): List<CatalogConfig> = readCatalogsForActiveProfile()
+    suspend fun getPersonalCatalogs(): List<CatalogConfig> = withContext(Dispatchers.Default) { readCatalogsForActiveProfile() }
 
     private fun managedDelivery(): PartnerIptvDelivery? =
         if (BuildConfig.PARTNER_MANAGEMENT_ENABLED) partnerDelivery?.get()?.activeDelivery() else null
@@ -265,7 +265,7 @@ class CatalogRepository @Inject constructor(
     suspend fun getCatalogsForProfile(profileId: String): List<CatalogConfig> {
         val safeProfileId = profileId.trim().ifBlank { "default" }
         val prefs = context.settingsDataStore.data.first()
-        return sanitizeCollectionCatalogs(readCatalogsFromPrefs(safeProfileId, prefs))
+        return withContext(Dispatchers.Default) { sanitizeCollectionCatalogs(readCatalogsFromPrefs(safeProfileId, prefs)) }
     }
 
     private fun pruneKidsListApprovals(prefs: MutablePreferences, profileId: String, catalogsJson: String) {
@@ -1048,7 +1048,7 @@ class CatalogRepository @Inject constructor(
     }
 
     /**
-     * Installs a collections document (Nuvio export format or ARVIO wrapper) from a
+     * Installs a collections document (collections export format or ARVIO wrapper) from a
      * URL or pasted JSON. Returns null when the input is not a collections document,
      * so the caller can fall back to the regular catalog-pack flow.
      */

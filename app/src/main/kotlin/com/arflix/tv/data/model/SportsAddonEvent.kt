@@ -1,5 +1,7 @@
 package com.arflix.tv.data.model
 
+import com.arflix.tv.util.replaceLiteral
+
 import com.arflix.tv.data.api.StremioMetaPreview
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
@@ -28,6 +30,21 @@ data class SportsAddonEvent(
     fun isLive(now: Long) = live && now - observedAt in -60_000L..299_999L &&
         (startsAt == null || startsAt <= now)
 }
+
+/**
+ * A copy restored from disk at app start. Its live marker is usually older than the
+ * five minutes [SportsAddonEvent.isLive] accepts, so a game that is still on would
+ * first show as not live and then jump back once the network load arrives. A game that
+ * started at most [RESTORED_LIVE_MS] ago keeps its marker until that load replaces it;
+ * anything older is no longer called live.
+ */
+fun SportsAddonEvent.restoredFromDisk(now: Long): SportsAddonEvent {
+    if (!live) return this
+    val stillOn = startsAt?.let { now - it in 0..RESTORED_LIVE_MS } ?: (now - observedAt in 0..RESTORED_LIVE_MS)
+    return if (stillOn) copy(observedAt = now) else copy(live = false)
+}
+
+const val RESTORED_LIVE_MS = 3 * 60 * 60_000L
 
 /** Overlapping catalogs may omit fields; keep the original live observation time. */
 fun mergeSportsAddonEvent(previous: SportsAddonEvent, incoming: SportsAddonEvent): SportsAddonEvent {
@@ -69,13 +86,13 @@ private val liveTitle = Regex("^LIVE\\s*:?\\s+", RegexOption.IGNORE_CASE)
 private val livePrefix = Regex("^LIVE\\s*:\\s*", RegexOption.IGNORE_CASE)
 private val terminalLine = Regex("^(finished|ended|cancelled|canceled|postponed|replay)\\b", RegexOption.IGNORE_CASE)
 private val utcScheduleFormat = DateTimeFormatter.ofPattern("d MMM uuuu HH:mm", Locale.ENGLISH)
-private fun cleanSportsStatus(value: String) = value.replace(statusSymbols, "").trim()
+private fun cleanSportsStatus(value: String) = value.replaceLiteral(statusSymbols, "").trim()
 
 fun StremioMetaPreview.toSportsAddonEvent(addon: Addon, catalog: AddonCatalog, now: Long,
     installation: String = sportsAddonInstallation(addon)): SportsAddonEvent? {
     val id = id?.takeIf { it.isNotBlank() } ?: return null
-    val title = name?.replace(statusSymbols, "")
-        ?.replace(liveTitle, "")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val title = name?.replaceLiteral(statusSymbols, "")
+        ?.replaceLiteral(liveTitle, "")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     if (id.startsWith("leaf:") || id.startsWith("recap:") || releaseInfo == "24/7" ||
         terminal.containsMatchIn("$title ${releaseInfo.orEmpty()}")) return null
     if (description.orEmpty().lineSequence().any { terminalLine.containsMatchIn(cleanSportsStatus(it)) }) return null

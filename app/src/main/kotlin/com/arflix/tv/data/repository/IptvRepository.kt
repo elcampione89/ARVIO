@@ -1,9 +1,12 @@
 package com.arflix.tv.data.repository
 
+import com.arflix.tv.util.replaceLiteral
+
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -24,7 +27,6 @@ import com.arflix.tv.network.IptvAccountUsage
 import com.arflix.tv.network.IptvProviderAccount
 import com.arflix.tv.network.withIptvAccountCheckGuard
 import com.arflix.tv.network.withIptvProviderRequestGuard
-import com.arflix.tv.network.iptvProviderCooldownMs
 import com.arflix.tv.util.IPTV_VOD_SEARCH_ENABLED_KEY
 import com.arflix.tv.util.AppLogger
 import com.arflix.tv.util.settingsDataStore
@@ -34,6 +36,9 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
+import com.google.gson.annotations.JsonAdapter
+import com.arflix.tv.data.api.LenientIntAdapter
+import com.arflix.tv.data.api.LenientStringAdapter
 import com.google.gson.reflect.TypeToken
 import com.google.gson.stream.JsonReader
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -42,7 +47,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
@@ -175,6 +182,9 @@ private object IptvIdSentinels {
 // Lists above this use the paged start-up (saved categories + first channels, rest on demand).
 // Lowered from 10,000 so typical ~10k IPTV lines open without reading every channel first.
 private const val LargeIptvListChannelCount = 3_000
+/** How long a channel a complete XMLTV parse had no programmes for is skipped by the visible-row fallback. */
+private const val VisibleXmlKnownMissingMs = 30 * 60_000L
+private const val VisibleXmlKnownMissingMaxEntries = 60_000
 private const val LargeListMemoryChannelLimit = 240
 private const val LargeListMemoryGuideLimit = 512
 private const val LargeListMemoryFavoriteGuideLimit = 256
@@ -218,7 +228,6 @@ internal object IptvTitleNormalizer {
         """\b(2160p|1080p|720p|480p|4k|uhd|fhd|hdr|dv|dovi|hevc|x265|x264|h264|remux|bluray|bdrip|webrip|web[- ]?dl|proper|repack|multi|dubbed|dual[- ]?audio)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val NON_ALPHA_NUM_REGEX = Regex("[^a-z0-9]+")
     private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
 
     /** Box-drawing bar some IPTV panels use in place of a pipe: "\u2503DE\u2503 Title". */
@@ -248,22 +257,44 @@ internal object IptvTitleNormalizer {
 
     fun normalize(value: String): String {
         if (value.isBlank()) return ""
-        val stripped = value
-            .replace(BOX_DRAWING_BAR, '|')
-            .replace(LEADING_PIPE_TAG_REGEX, " ")
-            .trimStart()
-            .replace(LANGUAGE_PREFIX_REGEX, " ")
-            .replace(BRACKET_CONTENT_REGEX, " ")
-            .replace(PAREN_CONTENT_REGEX, " ")
-            .replace(YEAR_PAREN_REGEX, " ")
-            .replace(SEASON_TOKEN_REGEX, " ")
-            .replace(EPISODE_TOKEN_REGEX, " ")
-            .replace(RELEASE_TAG_REGEX, " ")
-        return foldLetters(stripped)
+        // Latin letters fold to a-z; letters of other scripts (Greek, Cyrillic,
+        // Arabic, ...) are kept. Dropping them made such titles blank, so a
+        // provider named in those languages never matched any title.
+        return foldLetters(stripTags(value))
             .lowercase(Locale.US)
-            .replace(NON_ALPHA_NUM_REGEX, " ")
+            .replaceLiteral(NON_LETTER_DIGIT_REGEX, " ")
             .trim()
-            .replace(MULTI_SPACE_REGEX, " ")
+            .replaceLiteral(MULTI_SPACE_REGEX, " ")
+    }
+
+    private val NON_LETTER_DIGIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
+
+    /**
+     * A title search query that keeps every script. [normalize] folds to a-z,
+     * which turns Greek, Cyrillic, Arabic, Hebrew or Thai titles into nothing,
+     * so a provider whose library is named in such a language matched no title
+     * at all. TMDB searches localized titles, so the original letters are kept.
+     */
+    fun searchQuery(value: String): String {
+        if (value.isBlank()) return ""
+        return stripTags(value)
+            .replaceLiteral(NON_LETTER_DIGIT_REGEX, " ")
+            .trim()
+            .replaceLiteral(MULTI_SPACE_REGEX, " ")
+    }
+
+    private fun stripTags(value: String): String {
+        return value
+            .replace(BOX_DRAWING_BAR, '|')
+            .replaceLiteral(LEADING_PIPE_TAG_REGEX, " ")
+            .trimStart()
+            .replaceLiteral(LANGUAGE_PREFIX_REGEX, " ")
+            .replaceLiteral(BRACKET_CONTENT_REGEX, " ")
+            .replaceLiteral(PAREN_CONTENT_REGEX, " ")
+            .replaceLiteral(YEAR_PAREN_REGEX, " ")
+            .replaceLiteral(SEASON_TOKEN_REGEX, " ")
+            .replaceLiteral(EPISODE_TOKEN_REGEX, " ")
+            .replaceLiteral(RELEASE_TAG_REGEX, " ")
     }
 
     /**
@@ -283,7 +314,7 @@ internal object IptvTitleNormalizer {
             val replacement = nonDecomposableReplacement(character)
             if (replacement != null) mapped.append(replacement) else mapped.append(character)
         }
-        return Normalizer.normalize(mapped, Normalizer.Form.NFD).replace(DIACRITICS_REGEX, "")
+        return Normalizer.normalize(mapped, Normalizer.Form.NFD).replaceLiteral(DIACRITICS_REGEX, "")
     }
 
     /**
@@ -347,7 +378,13 @@ data class IptvPlaylistEntry(
     val importVod: Boolean? = true,
     val importSeries: Boolean? = true,
     val epgEnabled: Boolean? = true,
-    val catchupEnabled: Boolean? = true
+    val catchupEnabled: Boolean? = true,
+    /**
+     * Other server addresses for the same service, tried in order when [m3uUrl] fails to
+     * load or play ([IptvSourceFailover]). Never saved over [m3uUrl]. Nullable because
+     * entries saved before this field existed come back from Gson as null.
+     */
+    val backupUrls: List<String>? = null
 )
 
 /**
@@ -405,7 +442,17 @@ data class IptvCloudProfileState(
      * -> name. Keys use the playlist's own group name, like [hiddenGroups] and
      * [channelOrder]; only the label shown in Live TV changes.
      */
-    val groupNames: Map<String, String> = emptyMap()
+    val groupNames: Map<String, String> = emptyMap(),
+    /** Channel id -> channel whose guide it shows, or "none" ([IptvGuideFixes.sources]). */
+    val guideSources: Map<String, String> = emptyMap(),
+    /**
+     * Playlist/portal id -> minutes added to its guide times ([IptvGuideFixes.offsetMinutes]).
+     * Doubles on purpose: JSON numbers from any device parse, and Gson never fails the
+     * whole profile on a fractional value.
+     */
+    val guideOffsets: Map<String, Double> = emptyMap(),
+    /** Open the app straight into the last watched channel, full screen. */
+    val startLastChannel: Boolean = false
 )
 
 /** Longest category display name kept (matches ARVIO Web). */
@@ -470,6 +517,13 @@ class IptvRepository @Inject constructor(
     private val epgIndex by lazy { IptvEpgIndex(context) }
     private val channelStore by lazy { IptvChannelStore(context) }
     private val maxSeriesEpisodeCacheEntries = 8
+    private val unreachableSourceNames = kotlinx.coroutines.flow.MutableStateFlow<List<String>>(emptyList())
+
+    /**
+     * Names of the playlists and portals whose channel list could not be downloaded in the last
+     * full load, while other sources still loaded. Empty once every source answers again.
+     */
+    val unreachableSources: kotlinx.coroutines.flow.StateFlow<List<String>> = unreachableSourceNames
 
     @Volatile
     private var cachedChannels: List<IptvChannel> = emptyList()
@@ -744,6 +798,26 @@ class IptvRepository @Inject constructor(
     private var cachedNowNext: ConcurrentHashMap<String, IptvNowNext> = ConcurrentHashMap()
     private val emptyShortEpgCooldownUntil = ConcurrentHashMap<String, Long>()
     private val visibleXmlEpgCooldownUntil = ConcurrentHashMap<String, Long>()
+    /** One background-priority thread for [warmVodCachesIfPossible]. */
+    private val vodWarmDispatcher: kotlinx.coroutines.CoroutineDispatcher by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+            Thread({
+                runCatching {
+                    android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_LESS_FAVORABLE
+                    )
+                }
+                runnable.run()
+            }, "VodWarmWork").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
+    /**
+     * "<guide url>|<channel id>" -> until when a complete parse of that guide file is known
+     * not to have programmes for the channel. Scrolling a big list asks for every new window
+     * of guide-less channels; without this each window downloaded and parsed the whole XMLTV
+     * file again (about one core on TV hardware for as long as the user kept scrolling).
+     */
+    private val visibleXmlEpgKnownMissingUntil = ConcurrentHashMap<String, Long>()
 
     private val guideKeyCandidatesCache = java.util.Collections.synchronizedMap(
         object : java.util.LinkedHashMap<String, Set<String>>(512, 0.75f, true) {
@@ -1089,7 +1163,7 @@ class IptvRepository @Inject constructor(
     private val cacheRecentProgramLimit = 1
     private val cacheCatchupRecentProgramLimit = 96
     private val catchupRecentProgramLimit = IptvGuideHistory.MAX_PROGRAMS
-    private val catchupProbeCandidateLimit = 3
+    private val catchupProbeCandidateLimit = 4
     private val xtreamVodCacheMs = 6 * 60 * 60_000L
     private val iptvHttpClient: OkHttpClient by lazy {
         // Used for full playlist/EPG loading – generous timeouts for large
@@ -1123,6 +1197,21 @@ class IptvRepository @Inject constructor(
             .callTimeout(12, TimeUnit.SECONDS)
             .build()
     }
+    /**
+     * Catch-up probes are single user-started requests for a stream, not
+     * metadata. Kept off the metadata guard: a 403 or 5xx answer to one wrong
+     * timeshift guess used to pause the whole provider for up to 15 minutes,
+     * and every catch-up tried in that time failed at once with "no stream".
+     */
+    private val catchupProbeHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
+
     private val xtreamGuideHttpClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
             .withIptvProviderRequestGuard()
@@ -1216,7 +1305,9 @@ class IptvRepository @Inject constructor(
                 stalkerPortals = readStalkerPortals(prefs),
                 sortOrder = normalizeIptvSortOrder(prefs[sortOrderKey()])
             )
-        }
+        // Decrypting the stored URLs runs on every settings write (zapping saves the last
+        // channel); keep it off the main thread, where it showed up during channel changes.
+        }.flowOn(Dispatchers.Default)
 
     fun observeFavoriteGroups(): Flow<List<String>> =
         profileManager.activeProfileId.combine(context.settingsDataStore.data) { _, prefs ->
@@ -1625,6 +1716,72 @@ class IptvRepository @Inject constructor(
             decodeGroupNames(prefs[groupNamesKey()].orEmpty())
         }.distinctUntilChanged()
 
+    /** The user's guide corrections: guide picked per channel and time offset per playlist. */
+    fun observeGuideFixes(): Flow<IptvGuideFixes> =
+        profileManager.activeProfileId.combine(context.settingsDataStore.data) { _, prefs ->
+            decodeGuideFixes(prefs[guideSourcesKey()].orEmpty(), prefs[guideOffsetsKey()].orEmpty())
+        }.distinctUntilChanged()
+
+    /**
+     * Shows [sourceChannelId]'s guide on [channelId]. Null goes back to the guide the
+     * provider matched; [IptvGuideFixes.GUIDE_SOURCE_NONE] shows no guide.
+     */
+    suspend fun setGuideSource(channelId: String, sourceChannelId: String?) {
+        val id = channelId.trim()
+        if (id.isEmpty()) return
+        editLocalIptvSettings { prefs ->
+            val current = decodeGuideFixes(prefs[guideSourcesKey()].orEmpty(), "").sources.toMutableMap()
+            val source = sourceChannelId?.trim().orEmpty()
+            if (source.isEmpty() || source == id) current.remove(id) else current[id] = source
+            if (current.isEmpty()) prefs.remove(guideSourcesKey()) else prefs[guideSourcesKey()] = gson.toJson(current)
+        }
+        invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "guide source")
+    }
+
+    /** Moves every programme time of one playlist's guide by [minutes] (0 removes the correction). */
+    suspend fun setGuideOffset(playlistId: String, minutes: Int) {
+        val id = playlistId.trim()
+        if (id.isEmpty()) return
+        editLocalIptvSettings { prefs ->
+            val current = decodeGuideFixes("", prefs[guideOffsetsKey()].orEmpty()).offsetMinutes.toMutableMap()
+            val normalized = normalizeGuideOffsets(mapOf(id to minutes))[id]
+            if (normalized == null) current.remove(id) else current[id] = normalized
+            if (current.isEmpty()) prefs.remove(guideOffsetsKey()) else prefs[guideOffsetsKey()] = gson.toJson(current)
+        }
+        invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "guide offset")
+    }
+
+    fun observeStartLastChannel(): Flow<Boolean> =
+        profileManager.activeProfileId.combine(context.settingsDataStore.data) { _, prefs ->
+            prefs[startLastChannelKey()] == "true"
+        }.distinctUntilChanged()
+
+    suspend fun setStartLastChannel(enabled: Boolean) {
+        editLocalIptvSettings { prefs ->
+            if (enabled) prefs[startLastChannelKey()] = "true" else prefs.remove(startLastChannelKey())
+        }
+        invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "start last channel")
+    }
+
+    /** Show a channel that several sources carry once in "All channels" (on unless turned off). */
+    fun observeMergeSourceChannels(): Flow<Boolean> =
+        profileManager.activeProfileId.combine(context.settingsDataStore.data) { _, prefs ->
+            prefs[mergeSourceChannelsKey()] != "false"
+        }.distinctUntilChanged()
+
+    suspend fun setMergeSourceChannels(enabled: Boolean) {
+        editLocalIptvSettings { prefs ->
+            if (enabled) prefs.remove(mergeSourceChannelsKey()) else prefs[mergeSourceChannelsKey()] = "false"
+        }
+    }
+
+    /** The channel to open the app in, when the user turned that on and has watched one. */
+    suspend fun startupChannelId(): String? {
+        val prefs = context.settingsDataStore.data.first()
+        if (prefs[startLastChannelKey()] != "true") return null
+        return decodeTvSessionState(prefs[tvSessionKey()].orEmpty()).lastChannelId.trim().takeIf { it.isNotEmpty() }
+    }
+
     fun observeVodSearchEnabled(): Flow<Boolean> =
         context.settingsDataStore.data.map { prefs ->
             prefs[IPTV_VOD_SEARCH_ENABLED_KEY] ?: true
@@ -1808,7 +1965,7 @@ class IptvRepository @Inject constructor(
         val nextConfig = previousConfig.copy(stalkerPortals = nextPortals)
         val previousSourceKey = epgIndexKey(profileId, previousConfig)
         val sourceChanged = buildSourceSignature(previousConfig) != buildSourceSignature(nextConfig)
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             prefs[stalkerPortalsKey()] = gson.toJson(nextPortals)
             // Clear legacy single-portal keys so the list store becomes the source of truth.
             prefs.remove(stalkerPortalUrlKey())
@@ -1828,7 +1985,7 @@ class IptvRepository @Inject constructor(
         val previousConfig = observeConfig().first()
         val previousSourceKey = epgIndexKey(profileId, previousConfig)
         val sourceChanged = previousConfig.stalkerPortals.isNotEmpty()
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             prefs.remove(stalkerPortalsKey())
             prefs.remove(stalkerPortalUrlKey())
             prefs.remove(stalkerMacAddressKey())
@@ -1873,7 +2030,7 @@ class IptvRepository @Inject constructor(
             .map { it.id }
             .filterNot { id -> normalized.any { it.id == id } }
 
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             prefs[stalkerPortalsKey()] = gson.toJson(normalized)
             // Clear legacy single-portal keys so the list store stays authoritative.
             prefs.remove(stalkerPortalUrlKey())
@@ -1906,7 +2063,7 @@ class IptvRepository @Inject constructor(
 
     suspend fun saveSortOrder(sortOrder: String) {
         val normalizedSortOrder = normalizeIptvSortOrder(sortOrder)
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             prefs[sortOrderKey()] = normalizedSortOrder
         }
         invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "save iptv sort order")
@@ -2111,7 +2268,11 @@ class IptvRepository @Inject constructor(
             importVod = playlist.importVod ?: true,
             importSeries = playlist.importSeries ?: true,
             epgEnabled = playlist.epgEnabled ?: true,
-            catchupEnabled = playlist.catchupEnabled ?: true
+            catchupEnabled = playlist.catchupEnabled ?: true,
+            backupUrls = IptvSourceFailover.candidates(
+                m3uUrl,
+                runCatching { playlist.backupUrls }.getOrNull().orEmpty().map(::normalizeStoredIptvUrl),
+            ).drop(1).ifEmpty { null }
         )
     }
 
@@ -2280,6 +2441,9 @@ class IptvRepository @Inject constructor(
         if (program.catchupAvailable == false) {
             throw IOException(context.getString(R.string.iptv_no_catchup))
         }
+        // The timeshift start is the panel's wall-clock time; learn its zone
+        // once so the first candidate is the one the panel expects.
+        resolveXtreamCredentials(channel.streamUrl)?.let { ensureXtreamServerZone(it) }
         val candidates = getCatchupUrlCandidates(channel, program)
         if (candidates.isEmpty()) throw IOException(context.getString(R.string.iptv_no_catchup))
         val safeAttempt = startAttempt.coerceAtLeast(0)
@@ -2288,7 +2452,14 @@ class IptvRepository @Inject constructor(
         return withContext(Dispatchers.IO) {
             for (candidate in ordered.take(catchupProbeCandidateLimit)) {
                 val probe = probePlaybackUrl(candidate, channel.requestHeaders)
-                if (probe != null && probe.isPlayable) {
+                if (probe == null) {
+                    // No answer in time is not a refusal: archives can take a
+                    // while to start. Let the player try it, as other players do,
+                    // instead of reporting "no catch-up" straight away.
+                    System.err.println("[IPTV-Catchup] unverified, handing to player url=${redactIptvUrl(candidate)}")
+                    return@withContext candidate
+                }
+                if (probe.isPlayable) {
                     System.err.println(
                         "[IPTV-Catchup] selected " +
                             "${if (candidate == ordered.firstOrNull()) "primary" else "fallback"} " +
@@ -2296,16 +2467,15 @@ class IptvRepository @Inject constructor(
                     )
                     return@withContext probe.finalUrl
                 }
-                if (probe != null) {
-                    System.err.println(
-                        "[IPTV-Catchup] rejected status=${probe.statusCode} reason=${probe.reason} " +
-                            "url=${redactIptvUrl(candidate)}"
-                    )
-                    if (iptvProviderCooldownMs(probe.statusCode, null, System.currentTimeMillis()) > 0L) {
-                        throw IOException("Catch-up stopped: provider returned HTTP ${probe.statusCode}. Please wait before retrying.")
-                    }
+                System.err.println(
+                    "[IPTV-Catchup] rejected status=${probe.statusCode} reason=${probe.reason} " +
+                        "url=${redactIptvUrl(candidate)}"
+                )
+                // A wrong start time or URL shape is often answered with 401/403/404/5xx;
+                // that only rules out this candidate. Only rate limiting stops the scan.
+                if (probe.statusCode in CATCHUP_RATE_LIMIT_STATUSES) {
+                    throw IOException("Catch-up stopped: provider returned HTTP ${probe.statusCode}. Please wait before retrying.")
                 }
-                if (probe == null) break
             }
             throw IOException(context.getString(R.string.iptv_no_catchup))
         }
@@ -2396,49 +2566,18 @@ class IptvRepository @Inject constructor(
         streamId: Int,
         program: IptvProgram,
         durationMin: Long
-    ): List<String> {
-        val serverStartMs = program.startUtcMillis + getServerOffset(creds)
-        val minutePattern = IptvRepoDateRegexes.MINUTE_PATTERN
-        val secondPattern = IptvRepoDateRegexes.SECOND_PATTERN
-        val spaceSecondPattern = IptvRepoDateRegexes.SPACE_SECOND_PATTERN
-        val spaceMinutePattern = IptvRepoDateRegexes.SPACE_MINUTE_PATTERN
-        val hasSecondOffset = serverStartMs % 60_000L != 0L || program.startUtcMillis % 60_000L != 0L
-        val starts = if (hasSecondOffset) {
-            listOf(
-                formatUtcDateTime(serverStartMs, secondPattern),
-                formatUtcDateTime(program.startUtcMillis, secondPattern),
-                formatUtcDateTime(serverStartMs, spaceSecondPattern),
-                formatUtcDateTime(program.startUtcMillis, spaceSecondPattern),
-                formatUtcDateTime(serverStartMs, minutePattern),
-                formatUtcDateTime(program.startUtcMillis, minutePattern),
-                formatUtcDateTime(serverStartMs, spaceMinutePattern),
-                formatUtcDateTime(program.startUtcMillis, spaceMinutePattern)
-            )
-        } else {
-            listOf(
-                formatUtcDateTime(serverStartMs, minutePattern),
-                formatUtcDateTime(program.startUtcMillis, minutePattern),
-                formatUtcDateTime(serverStartMs, secondPattern),
-                formatUtcDateTime(program.startUtcMillis, secondPattern),
-                formatUtcDateTime(serverStartMs, spaceSecondPattern),
-                formatUtcDateTime(program.startUtcMillis, spaceSecondPattern),
-                formatUtcDateTime(serverStartMs, spaceMinutePattern),
-                formatUtcDateTime(program.startUtcMillis, spaceMinutePattern)
-            )
-        }.distinct()
-
-        return buildList {
-            starts.forEach { startStr ->
-                add(buildXtreamTimeshiftPathUrl(creds, streamId, startStr, durationMin, extension = "ts"))
-                add(buildXtreamTimeshiftPathUrl(creds, streamId, startStr, durationMin, extension = null))
-                add(buildXtreamTimeshiftQueryUrl(creds, streamId, startStr, durationMin, includeStreamingPrefix = true))
-                add(buildXtreamTimeshiftQueryUrl(creds, streamId, startStr, durationMin, includeStreamingPrefix = false))
-                add(buildXtreamTimeshiftQueryUrl(creds, streamId, startStr, durationMin, includeStreamingPrefix = true, streamParameter = "stream_id"))
-                add(buildXtreamTimeshiftQueryUrl(creds, streamId, startStr, durationMin, includeStreamingPrefix = false, streamParameter = "stream_id"))
-                add(buildXtreamTimeshiftPathUrl(creds, streamId, startStr, durationMin, extension = "m3u8"))
-            }
-        }.distinct()
-    }
+    ): List<String> = xtreamCatchupUrlCandidates(
+        starts = xtreamCatchupStartTimes(
+            startUtcMillis = program.startUtcMillis,
+            serverZone = cachedXtreamServerZone(creds),
+            epgOffsetMs = getServerOffset(creds),
+            deviceZone = ZoneId.systemDefault(),
+        ),
+        pathUrl = { start, ext -> buildXtreamTimeshiftPathUrl(creds, streamId, start, durationMin, ext) },
+        queryUrl = { start, prefix, param ->
+            buildXtreamTimeshiftQueryUrl(creds, streamId, start, durationMin, prefix, param)
+        },
+    )
 
     private fun formatUtcDateTime(epochMs: Long, formatter: DateTimeFormatter): String {
         return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMs), ZoneId.of("UTC")).format(formatter)
@@ -2643,7 +2782,7 @@ class IptvRepository @Inject constructor(
                     builder.header(name, value)
                 }
             }
-            xtreamGuideHttpClient.newCall(builder.build()).execute().use { response ->
+            catchupProbeHttpClient.newCall(builder.build()).execute().use { response ->
                 val statusCode = response.code
                 if (statusCode !in 200..399) {
                     return@use PlaybackProbeResult(
@@ -2713,13 +2852,16 @@ class IptvRepository @Inject constructor(
             prefs.remove(tvSessionKey())
             prefs.remove(channelOrderKey())
             prefs.remove(groupNamesKey())
+            prefs.remove(guideSourcesKey())
+            prefs.remove(guideOffsetsKey())
             IptvCloudFields.stamp(prefs, profileId, org.json.JSONObject()
                 .put("playlists", org.json.JSONArray()).put("m3uUrl", "").put("epgUrl", "")
                 .put("stalkerPortals", org.json.JSONArray()).put("stalkerPortalUrl", "").put("stalkerMacAddress", "")
                 .put("favoriteGroups", org.json.JSONArray()).put("favoriteChannels", org.json.JSONArray())
                 .put("hiddenGroups", org.json.JSONArray()).put("lockedGroups", org.json.JSONArray())
                 .put("groupOrder", org.json.JSONArray()).put("groupOrderSchema", IPTV_GROUP_ORDER_SCHEMA)
-                .put("channelOrder", org.json.JSONObject()).put("groupNames", org.json.JSONObject()))
+                .put("channelOrder", org.json.JSONObject()).put("groupNames", org.json.JSONObject())
+                .put("guideSources", org.json.JSONObject()).put("guideOffsets", org.json.JSONObject()))
         }
         groupOrderLocallyDirty = true
         cachedStalkerApis = emptyMap()
@@ -2790,7 +2932,7 @@ class IptvRepository @Inject constructor(
     suspend fun toggleFavoriteGroup(groupName: String) {
         val trimmed = groupName.trim()
         if (trimmed.isEmpty()) return
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeFavoriteGroups(prefs).toMutableList()
             if (existing.contains(trimmed)) {
                 existing.remove(trimmed)
@@ -2806,7 +2948,7 @@ class IptvRepository @Inject constructor(
     suspend fun toggleHiddenGroup(playlistId: String, groupName: String) {
         val trimmed = PlaylistGroupKey.build(playlistId, groupName.trim())
         if (groupName.trim().isEmpty()) return
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeHiddenGroups(prefs).toMutableList()
             if (existing.contains(trimmed)) {
                 existing.remove(trimmed)
@@ -2886,7 +3028,7 @@ class IptvRepository @Inject constructor(
         val trimmedPlaylist = playlistId.trim()
         if (trimmedPlaylist.isEmpty() || trimmedGroup.isEmpty()) return
         val key = PlaylistGroupKey.build(trimmedPlaylist, trimmedGroup)
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeLockedGroups(prefs).toMutableList()
             if (!existing.remove(key)) existing.add(key)
             if (existing.isEmpty()) prefs.remove(lockedGroupsKey())
@@ -2910,7 +3052,7 @@ class IptvRepository @Inject constructor(
             .map { PlaylistGroupKey.build(trimmedId, it) }
             .toHashSet()
         if (targetKeys.isEmpty()) return
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeHiddenGroups(prefs).toMutableList()
             if (hidden) {
                 existing.addAll(targetKeys)
@@ -2930,7 +3072,7 @@ class IptvRepository @Inject constructor(
     suspend fun clearGroupPreferences(playlistId: String) {
         val trimmedId = playlistId.trim()
         if (trimmedId.isEmpty()) return
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val retainedHidden = decodeHiddenGroups(prefs)
                 .filterNot { PlaylistGroupKey(it).playlistId == trimmedId }
             if (retainedHidden.isEmpty()) prefs.remove(hiddenGroupsKey())
@@ -2965,9 +3107,9 @@ class IptvRepository @Inject constructor(
         val target = PlaylistGroupKey.build(playlistId, groupName.trim())
         if (groupName.trim().isEmpty()) return
         val currentKeys = currentGroups.map { PlaylistGroupKey.build(playlistId, it.trim()) }
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val order = mergedGroupOrder(decodeGroupOrder(prefs), currentKeys)
-            if (order.isEmpty()) return@edit
+            if (order.isEmpty()) return@editLocalIptvSettings
             val idx = order.indexOf(target)
             if (idx > 0) { order.removeAt(idx); order.add(idx - 1, target) }
             prefs[groupOrderKey()] = gson.toJson(replacePlaylistGroupOrder(decodeGroupOrder(prefs), order, playlistId))
@@ -2981,9 +3123,9 @@ class IptvRepository @Inject constructor(
         val target = PlaylistGroupKey.build(playlistId, groupName.trim())
         if (groupName.trim().isEmpty()) return
         val currentKeys = currentGroups.map { PlaylistGroupKey.build(playlistId, it.trim()) }
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val order = mergedGroupOrder(decodeGroupOrder(prefs), currentKeys)
-            if (order.isEmpty()) return@edit
+            if (order.isEmpty()) return@editLocalIptvSettings
             if (target !in order && currentKeys.contains(target)) order.add(target)
             order.remove(target)
             order.add(0, target)
@@ -2998,9 +3140,9 @@ class IptvRepository @Inject constructor(
         val target = PlaylistGroupKey.build(playlistId, groupName.trim())
         if (groupName.trim().isEmpty()) return
         val currentKeys = currentGroups.map { PlaylistGroupKey.build(playlistId, it.trim()) }
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val order = mergedGroupOrder(decodeGroupOrder(prefs), currentKeys)
-            if (order.isEmpty()) return@edit
+            if (order.isEmpty()) return@editLocalIptvSettings
             val idx = order.indexOf(target)
             if (idx >= 0 && idx < order.size - 1) { order.removeAt(idx); order.add(idx + 1, target) }
             prefs[groupOrderKey()] = gson.toJson(replacePlaylistGroupOrder(decodeGroupOrder(prefs), order, playlistId))
@@ -3011,7 +3153,7 @@ class IptvRepository @Inject constructor(
     }
 
     suspend fun resetGroupOrder(playlistId: String) {
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeGroupOrder(prefs).toMutableList()
             existing.removeAll { PlaylistGroupKey(it).playlistId == playlistId }
             prefs[groupOrderKey()] = gson.toJson(existing)
@@ -3024,7 +3166,7 @@ class IptvRepository @Inject constructor(
     suspend fun toggleFavoriteChannel(channelId: String) {
         val trimmed = channelId.trim()
         if (trimmed.isEmpty()) return
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeFavoriteChannels(prefs).toMutableList()
             if (existing.contains(trimmed)) {
                 existing.remove(trimmed)
@@ -3041,7 +3183,7 @@ class IptvRepository @Inject constructor(
         val trimmed = channelId.trim()
         if (trimmed.isEmpty()) return
         var changed = false
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeFavoriteChannels(prefs)
             val updated = favoriteChannelsWithMembership(existing, trimmed, favorite)
             if (updated != existing) {
@@ -3066,12 +3208,12 @@ class IptvRepository @Inject constructor(
         val trimmed = channelId.trim()
         if (trimmed.isEmpty() || delta == 0) return
         var changed = false
-        context.settingsDataStore.edit { prefs ->
+        editLocalIptvSettings { prefs ->
             val existing = decodeFavoriteChannels(prefs).toMutableList()
             val from = existing.indexOf(trimmed)
-            if (from < 0) return@edit
+            if (from < 0) return@editLocalIptvSettings
             val to = (from + delta).coerceIn(0, existing.lastIndex)
-            if (to == from) return@edit
+            if (to == from) return@editLocalIptvSettings
             existing.removeAt(from)
             existing.add(to, trimmed)
             prefs[favoriteChannelsKey()] = gson.toJson(existing)
@@ -3255,6 +3397,7 @@ class IptvRepository @Inject constructor(
                     cachedChannels
                 }
             } else {
+                var failedPlaylistNames = emptyList<String>()
                 coroutineScope {
                     val playlistResults = Array<MutableList<IptvChannel>?>(activePlaylists.size) { null }
                     val playlistErrors = arrayOfNulls<Throwable>(activePlaylists.size)
@@ -3301,8 +3444,11 @@ class IptvRepository @Inject constructor(
                         }
                     }.awaitAll()
                     synchronized(playlistResultsLock) {
+                        failedPlaylistNames = activePlaylists.filterIndexed { index, _ -> playlistErrors[index] != null }
+                            .map { it.name.ifBlank { it.id } }
                         val merged = playlistResults.flatMap { it.orEmpty() }
                         if (merged.isEmpty()) {
+                            unreachableSourceNames.value = emptyList()
                             playlistErrors.firstOrNull { it != null }?.let { throw it }
                         }
                         merged
@@ -3314,6 +3460,10 @@ class IptvRepository @Inject constructor(
                     if (stalkerApis.isNotEmpty()) {
                         cachedStalkerApis = stalkerApis
                     }
+                    // A portal that answered has a session; one without did not answer.
+                    val failedPortalNames = stalkerPortals.filter { it.id !in stalkerApis.keys }
+                        .map { it.name.ifBlank { it.portalUrl } }
+                    unreachableSourceNames.value = failedPlaylistNames + failedPortalNames
                     val merged = playlistChannels + stalkerChannels
                     cachedChannels = merged
                     cachedGroupedChannels = buildGroupedChannels(merged)
@@ -4109,8 +4259,21 @@ class IptvRepository @Inject constructor(
     fun pagedChannelCount(playlistId: String?, groupTitle: String?): Int =
         runCatching { channelStore.countForPlaylistGroup(currentEpgIndexKey, playlistId, groupTitle) }.getOrDefault(0)
 
-    fun pagedChannelWindow(playlistId: String?, groupTitle: String?, offset: Int, limit: Int, excludedGroups: Set<String> = emptySet()): List<IptvChannel> =
-        runCatching { channelStore.windowForPlaylistGroup(currentEpgIndexKey, playlistId, groupTitle, offset, limit, excludedGroups) }.getOrDefault(emptyList())
+    fun pagedChannelWindow(
+        playlistId: String?,
+        groupTitle: String?,
+        offset: Int,
+        limit: Int,
+        excludedGroups: Set<String> = emptySet(),
+        hideMergedCopies: Boolean = false,
+    ): List<IptvChannel> =
+        runCatching {
+            channelStore.windowForPlaylistGroup(currentEpgIndexKey, playlistId, groupTitle, offset, limit, excludedGroups, hideMergedCopies)
+        }.getOrDefault(emptyList())
+
+    /** Rows hidden in the merged "All channels" list because an earlier source has the channel. */
+    fun pagedMergedCopyCount(): Int =
+        runCatching { channelStore.mergedCopyCount(currentEpgIndexKey) }.getOrDefault(0)
 
     /**
      * Number of channels in the paged store.
@@ -4253,19 +4416,7 @@ class IptvRepository @Inject constructor(
             System.err.println("[EPG-Refresh] refreshEpgForChannels: requested=${requested.size} resolved=${channels.size}")
             if (channels.isEmpty()) return@withContext null
 
-            val activePlaylistById = activePlaylists(config).associateBy { it.id }
-            val fallbackCreds = resolveXtreamCredentials(config)
-            val channelsByCredentials = LinkedHashMap<XtreamCredentials, MutableList<IptvChannel>>()
-            for (channel in channels) {
-                val playlistId = channel.id.substringBefore(':', missingDelimiterValue = "")
-                    .takeIf { it.isNotBlank() }
-                val playlistCreds = playlistId
-                    ?.let { activePlaylistById[it] }
-                    ?.let { resolveXtreamCredentials(it) }
-                val creds = playlistCreds ?: fallbackCreds ?: continue
-                if (resolveXtreamStreamId(channel) == null) continue
-                channelsByCredentials.getOrPut(creds) { mutableListOf() }.add(channel)
-            }
+            val channelsByCredentials = groupXtreamChannelsByCredentials(config, channels)
             val allChannelsByCredentials = groupXtreamChannelsByCredentials(
                 config,
                 (cachedChannels + channels).distinctBy { it.id }
@@ -4406,27 +4557,17 @@ class IptvRepository @Inject constructor(
                 }
             }
 
-            val missingXmlChannels = channels.filter { channel ->
-                !hasProgramData(mergedNowNext[channel.id])
-            }
-            val hasXtreamRequestedChannels = channelsByCredentials.isNotEmpty()
-            var xmlFallback: Map<String, IptvNowNext> = emptyMap()
-            var isXmlCached = false
-            if (missingXmlChannels.isNotEmpty() && !preferFullCatchupHistory && !hasXtreamRequestedChannels) {
-                val result = fetchVisibleXmlEpgForChannels(config, missingXmlChannels)
-                xmlFallback = result.first
-                isXmlCached = result.second
-                if (xmlFallback.isNotEmpty()) {
-                    mergedNowNext.putAll(xmlFallback)
-                    System.err.println(
-                        "[EPG-Refresh] XMLTV visible fallback added ${xmlFallback.size} channels"
-                    )
+            var indexedXmlChannels = emptySet<String>()
+            if (!preferFullCatchupHistory) {
+                val xtreamIds = channelsByCredentials.values.flatten().mapTo(HashSet()) { it.id }
+                val missingXmlChannels = channels.filter { !hasProgramData(mergedNowNext[it.id]) }
+                if (missingXmlChannels.isNotEmpty()) {
+                    val result = fetchVisibleXmlEpgForChannels(config, missingXmlChannels, xtreamIds)
+                    indexedXmlChannels = result.alreadyIndexed.filterTo(HashSet()) { !hasProgramData(mergedNowNext[it]) }
+                    result.guide.forEach { (id, guide) ->
+                        if (!hasProgramData(mergedNowNext[id])) mergedNowNext[id] = guide
+                    }
                 }
-            } else if (missingXmlChannels.isNotEmpty() && hasXtreamRequestedChannels) {
-                System.err.println(
-                    "[EPG-Refresh] Skipping XMLTV visible fallback for Xtream channels; " +
-                        "missing=${missingXmlChannels.size}"
-                )
             }
             if (mergedNowNext.isEmpty()) return@withContext null
 
@@ -4439,11 +4580,7 @@ class IptvRepository @Inject constructor(
             cachedNowNext.putAll(mergedForCache)
             cachedEpgAt = System.currentTimeMillis()
 
-            val toPersist = if (isXmlCached && xmlFallback.isNotEmpty()) {
-                mergedForCache.filterKeys { it !in xmlFallback.keys }
-            } else {
-                mergedForCache
-            }
+            val toPersist = if (indexedXmlChannels.isEmpty()) mergedForCache else mergedForCache.filterKeys { it !in indexedXmlChannels }
             if (toPersist.isNotEmpty()) {
                 persistEpgIndexChannels(config, toPersist, cachedEpgAt)
             }
@@ -4469,19 +4606,25 @@ class IptvRepository @Inject constructor(
             }
     }
 
+    private data class VisibleXmlGuide(val guide: Map<String, IptvNowNext>, val alreadyIndexed: Set<String>)
+
     private suspend fun fetchVisibleXmlEpgForChannels(
         config: IptvConfig,
-        channels: List<IptvChannel>
-    ): Pair<Map<String, IptvNowNext>, Boolean> {
-        if (channels.isEmpty()) return Pair(emptyMap(), false)
+        channels: List<IptvChannel>,
+        xtreamIds: Set<String>,
+    ): VisibleXmlGuide {
+        if (channels.isEmpty()) return VisibleXmlGuide(emptyMap(), emptySet())
         var candidates = resolveScopedEpgCandidates(config)
-        if (candidates.isEmpty()) {
+        if (candidates.none { candidate ->
+                channelsForScopedEpgCandidate(candidate, channels, config).any { !candidate.providerFallback || it.id !in xtreamIds }
+            }) {
             // No guide known yet: the playlist may name one in its #EXTM3U line, which is
             // never read when the channels come from the store instead of a playlist parse.
-            discoverEmbeddedEpgSourcesIfNeeded(activePlaylists(config))
+            val missingPlaylists = channels.mapTo(HashSet()) { it.id.substringBefore(':', missingDelimiterValue = "") }
+            discoverEmbeddedEpgSourcesIfNeeded(activePlaylists(config).filter { it.id in missingPlaylists })
             candidates = resolveScopedEpgCandidates(config)
         }
-        if (candidates.isEmpty()) return Pair(emptyMap(), false)
+        if (candidates.isEmpty()) return VisibleXmlGuide(emptyMap(), emptySet())
 
         val playlistKey = channels
             .asSequence()
@@ -4504,7 +4647,7 @@ class IptvRepository @Inject constructor(
             System.err.println(
                 "[EPG-Refresh] Skipping XMLTV visible fallback for ${(cooldownUntil - nowMs) / 1000}s"
             )
-            return Pair(emptyMap(), false)
+            return VisibleXmlGuide(emptyMap(), emptySet())
         }
         visibleXmlEpgCooldownUntil[cooldownKey] = nowMs + 90_000L
 
@@ -4514,15 +4657,24 @@ class IptvRepository @Inject constructor(
         val guideChannels = smallListChannelsForGuide()
             ?.let { all -> (channels + all).distinctBy { it.id } }
             ?: channels
-        val visibleCandidates = candidates.take(2)
-        for ((index, candidate) in visibleCandidates.withIndex()) {
+        val pending = channels.associateByTo(LinkedHashMap()) { it.id }
+        val guide = LinkedHashMap<String, IptvNowNext>()
+        val indexed = HashSet<String>()
+        val attempts = HashMap<String?, Int>()
+        for (candidate in candidates) {
+            if (pending.isEmpty()) break
+            val count = attempts.getOrDefault(candidate.playlistId, 0)
+            if (count >= 2) continue
+            val requested = channelsForScopedEpgCandidate(candidate, pending.values.toList(), config)
+                .filter { !candidate.providerFallback || it.id !in xtreamIds }
+                .filter { (visibleXmlEpgKnownMissingUntil["${candidate.url}|${it.id}"] ?: 0L) <= nowMs }
+            if (requested.isEmpty()) continue
             val candidateChannels = channelsForScopedEpgCandidate(candidate, guideChannels, config)
-            if (candidateChannels.isEmpty()) continue
-            System.err.println(
-                "[EPG-Refresh] XMLTV visible fallback ${index + 1}/${visibleCandidates.size} " +
-                    "for ${candidateChannels.size} channels"
-            )
+                .filter { !candidate.providerFallback || it.id !in xtreamIds }
+            attempts[candidate.playlistId] = count + 1
+            System.err.println("[EPG-Refresh] XMLTV fallback for ${requested.size} missing channels")
             var isCached = false
+            var parseCompleted = false
             val parsed = runCatching {
                 guideRequestBudget.request(candidate.url) {
                     withTimeoutOrNull(12_000L) {
@@ -4531,8 +4683,8 @@ class IptvRepository @Inject constructor(
                             fetchAndParseEpg(
                                 candidate.url,
                                 candidateChannels,
-                                notModifiedCheckChannels = channelsForScopedEpgCandidate(candidate, channels, config),
-                            ) { jobContext.ensureActive() }
+                                notModifiedCheckChannels = requested,
+                            ) { jobContext.ensureActive() }.also { parseCompleted = true }
                         }
                     }
                 } ?: emptyMap()
@@ -4554,14 +4706,30 @@ class IptvRepository @Inject constructor(
                 System.err.println("[EPG-Refresh] XMLTV visible fallback failed: ${error.message}")
             }.getOrDefault(emptyMap())
 
-            if (parsed.isNotEmpty() && hasAnyProgramData(parsed)) {
-                visibleXmlEpgCooldownUntil[cooldownKey] = System.currentTimeMillis() + 30_000L
-                return Pair(parsed, isCached)
+            parsed.forEach { (id, data) ->
+                if (hasProgramData(data) && guide.putIfAbsent(id, data) == null) {
+                    if (isCached) indexed.add(id)
+                    pending.remove(id)
+                }
             }
+            if (parseCompleted) rememberXmlGuideMisses(candidate.url, requested, parsed)
         }
 
-        visibleXmlEpgCooldownUntil[cooldownKey] = System.currentTimeMillis() + 5 * 60_000L
-        return Pair(emptyMap(), false)
+        visibleXmlEpgCooldownUntil[cooldownKey] = System.currentTimeMillis() + if (guide.isEmpty()) 5 * 60_000L else 30_000L
+        return VisibleXmlGuide(guide, indexed)
+    }
+
+    /** Requested channels a completed parse of [url] gave no programmes are not asked for again for a while. */
+    private fun rememberXmlGuideMisses(url: String, requested: List<IptvChannel>, parsed: Map<String, IptvNowNext>) {
+        val now = System.currentTimeMillis()
+        if (visibleXmlEpgKnownMissingUntil.size > VisibleXmlKnownMissingMaxEntries) {
+            visibleXmlEpgKnownMissingUntil.entries.removeIf { it.value <= now }
+            if (visibleXmlEpgKnownMissingUntil.size > VisibleXmlKnownMissingMaxEntries) visibleXmlEpgKnownMissingUntil.clear()
+        }
+        val until = now + VisibleXmlKnownMissingMs
+        requested.forEach { channel ->
+            if (!hasProgramData(parsed[channel.id])) visibleXmlEpgKnownMissingUntil["$url|${channel.id}"] = until
+        }
     }
 
     /** Every channel of the active list when it is at most [LargeIptvListChannelCount], else null. */
@@ -4749,6 +4917,7 @@ class IptvRepository @Inject constructor(
         cachedNowNext = ConcurrentHashMap()
         cachedPlaylistAt = 0L
         cachedEpgAt = 0L
+        visibleXmlEpgKnownMissingUntil.clear()
         stalkerEpgCache.clear()
         stalkerShortEpgCache.clear()
         stalkerVodSearchCache.clear()
@@ -4867,6 +5036,45 @@ class IptvRepository @Inject constructor(
         cacheOwnerProfileId = profileId
         cacheOwnerConfigSig = sig
         currentEpgIndexKey = epgIndexKey(profileId, config)
+    }
+
+    /**
+     * A local edit of the current profile's IPTV settings. Every synced field the edit changes gets
+     * a fresh cloud timestamp, so the next sync keeps it instead of an older copy from another
+     * device; without one, a portal added on one device was replaced by the other device's list.
+     * Cloud imports write directly: an applied cloud value is not a new local change.
+     */
+    private suspend fun editLocalIptvSettings(transform: suspend (MutablePreferences) -> Unit) {
+        val profileId = profileManager.getProfileIdSync()
+        context.settingsDataStore.edit { prefs ->
+            val before = syncedIptvFieldValues(prefs, profileId)
+            transform(prefs)
+            val changed = IptvCloudFields.changed(before, syncedIptvFieldValues(prefs, profileId))
+            if (changed.length() > 0) IptvCloudFields.stamp(prefs, profileId, changed)
+        }
+    }
+
+    private fun syncedIptvFieldValues(prefs: Preferences, profileId: String): Map<String, Any> {
+        fun json(key: Preferences.Key<String>, empty: () -> Any): Any {
+            val raw = prefs[key]?.takeIf { it.isNotBlank() } ?: return empty()
+            return runCatching<Any> {
+                if (raw.trimStart().startsWith("{")) org.json.JSONObject(raw) else org.json.JSONArray(raw)
+            }.getOrDefault(raw)
+        }
+        return mapOf(
+            "stalkerPortals" to org.json.JSONArray(gson.toJson(readStalkerPortalsFor(prefs, profileId))),
+            "favoriteGroups" to json(favoriteGroupsKeyFor(profileId)) { org.json.JSONArray() },
+            "favoriteChannels" to json(favoriteChannelsKeyFor(profileId)) { org.json.JSONArray() },
+            "hiddenGroups" to json(hiddenGroupsKeyFor(profileId)) { org.json.JSONArray() },
+            "lockedGroups" to json(lockedGroupsKeyFor(profileId)) { org.json.JSONArray() },
+            "groupOrder" to json(groupOrderKeyFor(profileId)) { org.json.JSONArray() },
+            "channelOrder" to json(channelOrderKeyFor(profileId)) { org.json.JSONObject() },
+            "groupNames" to json(groupNamesKeyFor(profileId)) { org.json.JSONObject() },
+            "guideSources" to json(guideSourcesKeyFor(profileId)) { org.json.JSONObject() },
+            "guideOffsets" to json(guideOffsetsKeyFor(profileId)) { org.json.JSONObject() },
+            "startLastChannel" to (prefs[startLastChannelKeyFor(profileId)] == "true"),
+            "sortOrder" to normalizeIptvSortOrder(prefs[sortOrderKeyFor(profileId)]),
+        )
     }
 
     private fun m3uUrlKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_m3u_url")
@@ -4991,6 +5199,29 @@ class IptvRepository @Inject constructor(
     private fun groupNamesKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_group_names")
     private fun groupNamesKeyFor(profileId: String): Preferences.Key<String> =
         profileManager.profileStringKeyFor(profileId, "iptv_group_names")
+    private fun guideSourcesKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_guide_sources")
+    private fun guideSourcesKeyFor(profileId: String): Preferences.Key<String> =
+        profileManager.profileStringKeyFor(profileId, "iptv_guide_sources")
+    private fun guideOffsetsKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_guide_offsets")
+    private fun guideOffsetsKeyFor(profileId: String): Preferences.Key<String> =
+        profileManager.profileStringKeyFor(profileId, "iptv_guide_offsets")
+    private fun startLastChannelKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_start_last_channel")
+    private fun mergeSourceChannelsKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_merge_source_channels")
+    private fun startLastChannelKeyFor(profileId: String): Preferences.Key<String> =
+        profileManager.profileStringKeyFor(profileId, "iptv_start_last_channel")
+
+    private fun decodeGuideFixes(sourcesRaw: String, offsetsRaw: String): IptvGuideFixes {
+        val mapType = TypeToken.getParameterized(Map::class.java, String::class.java, Any::class.java).type
+        val sources = runCatching {
+            val type = TypeToken.getParameterized(Map::class.java, String::class.java, String::class.java).type
+            if (sourcesRaw.isBlank()) emptyMap() else normalizeGuideSources(gson.fromJson<Map<String, String>>(sourcesRaw, type))
+        }.getOrDefault(emptyMap())
+        val offsets = runCatching {
+            if (offsetsRaw.isBlank()) emptyMap() else normalizeGuideOffsets(gson.fromJson<Map<String, Any?>>(offsetsRaw, mapType))
+        }.getOrDefault(emptyMap())
+        return IptvGuideFixes(sources, offsets)
+    }
+
     private fun tvSessionKey(): Preferences.Key<String> = profileManager.profileStringKey("iptv_tv_session")
     private fun tvSessionKeyFor(profileId: String): Preferences.Key<String> =
         profileManager.profileStringKeyFor(profileId, "iptv_tv_session")
@@ -5190,6 +5421,10 @@ class IptvRepository @Inject constructor(
         val tvSessionRaw = prefs[tvSessionKeyFor(safeProfileId)].orEmpty()
         val channelOrderRaw = prefs[channelOrderKeyFor(safeProfileId)].orEmpty()
         val groupNamesRaw = prefs[groupNamesKeyFor(safeProfileId)].orEmpty()
+        val guideFixes = decodeGuideFixes(
+            prefs[guideSourcesKeyFor(safeProfileId)].orEmpty(),
+            prefs[guideOffsetsKeyFor(safeProfileId)].orEmpty(),
+        )
         val playlists = decodePlaylists(playlistsRaw)
         val stalkerPortals = readStalkerPortalsFor(prefs, safeProfileId)
         val validSourceIds = buildSet {
@@ -5237,7 +5472,10 @@ class IptvRepository @Inject constructor(
             playlists = playlists,
             tvSession = decodeTvSessionState(tvSessionRaw),
             channelOrder = decodeChannelOrder(channelOrderRaw),
-            groupNames = decodeGroupNames(groupNamesRaw)
+            groupNames = decodeGroupNames(groupNamesRaw),
+            guideSources = guideFixes.sources,
+            guideOffsets = guideFixes.offsetMinutes.mapValues { it.value.toDouble() },
+            startLastChannel = prefs[startLastChannelKeyFor(safeProfileId)] == "true"
         )
     }
 
@@ -5304,6 +5542,10 @@ class IptvRepository @Inject constructor(
         // Same Portal 1 migration as the other category keys.
         val normalizedGroupNames = normalizeIptvGroupNames(runCatching { state.groupNames }.getOrNull())
             .mapKeys { (key, _) -> StalkerPortalSupport.migrateLegacyPlaylistGroupKey(key) }
+        val normalizedGuideSources = normalizeGuideSources(runCatching { state.guideSources }.getOrNull())
+        val normalizedGuideOffsets = normalizeGuideOffsets(runCatching { state.guideOffsets }.getOrNull())
+        @Suppress("SENSELESS_COMPARISON")
+        val importedStartLastChannel = runCatching { state.startLastChannel == true }.getOrDefault(false)
         val normalizedFavoriteChannels = state.favoriteChannels
             .map(StalkerPortalSupport::migrateLegacyChannelId)
             .filter { it.isNotBlank() }
@@ -5357,6 +5599,12 @@ class IptvRepository @Inject constructor(
             else prefs[channelOrderKeyFor(safeProfileId)] = gson.toJson(normalizedChannelOrder)
             if (normalizedGroupNames.isEmpty()) prefs.remove(groupNamesKeyFor(safeProfileId))
             else prefs[groupNamesKeyFor(safeProfileId)] = gson.toJson(normalizedGroupNames)
+            if (normalizedGuideSources.isEmpty()) prefs.remove(guideSourcesKeyFor(safeProfileId))
+            else prefs[guideSourcesKeyFor(safeProfileId)] = gson.toJson(normalizedGuideSources)
+            if (normalizedGuideOffsets.isEmpty()) prefs.remove(guideOffsetsKeyFor(safeProfileId))
+            else prefs[guideOffsetsKeyFor(safeProfileId)] = gson.toJson(normalizedGuideOffsets)
+            if (importedStartLastChannel) prefs[startLastChannelKeyFor(safeProfileId)] = "true"
+            else prefs.remove(startLastChannelKeyFor(safeProfileId))
         }
         if (preservedConcurrentEdit) return true
         groupOrderLocallyDirty = false
@@ -5374,7 +5622,102 @@ class IptvRepository @Inject constructor(
         return if (completedAt > 0L) (System.currentTimeMillis() - completedAt).coerceAtLeast(0L) else Long.MAX_VALUE
     }
 
+    /**
+     * Loads [playlist] from its main URL and, when that fails or returns nothing, from
+     * each backup URL in turn. Channels from a backup are stored with main-server URLs
+     * (so ids, favorites and the cache stay the same) and playback is moved onto the
+     * backup through [activeSourceUrls].
+     */
     private suspend fun fetchChannelsForPlaylistWithRetries(
+        playlist: IptvPlaylistEntry,
+        onProgress: (IptvLoadProgress) -> Unit
+    ): List<IptvChannel> {
+        if (playlist.importLiveTv == false) return emptyList()
+        val candidates = IptvSourceFailover.candidates(playlist.m3uUrl, playlist.backupUrls)
+        if (candidates.size < 2) return fetchChannelsFromSource(playlist, onProgress)
+        var firstError: Throwable? = null
+        candidates.forEachIndexed { index, url ->
+            val source = if (index == 0) playlist else IptvSourceFailover.playlistOn(playlist, url)
+            val result = runCatching { fetchChannelsFromSource(source, onProgress) }
+            result.exceptionOrNull()?.let { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                if (firstError == null) firstError = error
+            }
+            val channels = result.getOrNull().orEmpty()
+            if (channels.isNotEmpty()) {
+                if (index == 0) {
+                    activeSourceUrls.remove(playlist.id)
+                    return channels
+                }
+                System.err.println("IptvRepository: playlist ${playlist.id} loaded from backup server ${index}")
+                activeSourceUrls[playlist.id] = url
+                return channels.map { channel -> channelOnMainServer(channel, candidates) }
+            }
+            if (index < candidates.lastIndex) {
+                System.err.println("IptvRepository: playlist ${playlist.id} server ${index} failed; trying the next one")
+            }
+        }
+        firstError?.let { throw it }
+        return emptyList()
+    }
+
+    /** [channel] from a backup server, moved back onto the main server with the id that gives. */
+    private fun channelOnMainServer(channel: IptvChannel, candidates: List<String>): IptvChannel {
+        val mainUrl = IptvSourceFailover.rewrite(channel.streamUrl, candidates, candidates.first())
+        if (mainUrl == null || mainUrl == channel.streamUrl) return channel
+        val id = if (channel.id.startsWith("m3u:")) buildChannelId(mainUrl, channel.epgId) else channel.id
+        return channel.copy(id = id, streamUrl = mainUrl)
+    }
+
+    /**
+     * Playlist id -> the backup server this session plays from. Memory only: the main
+     * URL is tried again on the next app start and on every successful main-server load.
+     */
+    private val activeSourceUrls = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun playlistForChannel(config: IptvConfig, channelId: String): IptvPlaylistEntry? {
+        if (channelId.startsWith("stalker:")) return null
+        val playlistId = channelId.substringBefore(':', missingDelimiterValue = "")
+        if (playlistId.isBlank()) return null
+        return config.playlists.firstOrNull { it.id == playlistId }
+    }
+
+    /** [url] moved onto the server [channel]'s source currently plays from (main unless it failed). */
+    suspend fun applySourceFailover(channel: IptvChannel, url: String): String {
+        if (activeSourceUrls.isEmpty()) return url
+        val playlist = playlistForChannel(observeConfig().first(), channel.id) ?: return url
+        val target = activeSourceUrls[playlist.id] ?: return url
+        val candidates = IptvSourceFailover.candidates(playlist.m3uUrl, playlist.backupUrls)
+        if (target !in candidates) {
+            activeSourceUrls.remove(playlist.id)
+            return url
+        }
+        return IptvSourceFailover.rewrite(url, candidates, target) ?: url
+    }
+
+    /** Servers [channel]'s source can play from; 0 or 1 means there is nothing to switch to. */
+    suspend fun sourceServerCount(channel: IptvChannel): Int {
+        val playlist = playlistForChannel(observeConfig().first(), channel.id) ?: return 0
+        return IptvSourceFailover.candidates(playlist.m3uUrl, playlist.backupUrls).size
+    }
+
+    /**
+     * After playback failed on every retry: moves [channel]'s source to its next server
+     * (wrapping back to the main URL). False when the source has no backup URLs.
+     */
+    suspend fun switchToNextSourceServer(channel: IptvChannel): Boolean {
+        val playlist = playlistForChannel(observeConfig().first(), channel.id) ?: return false
+        val candidates = IptvSourceFailover.candidates(playlist.m3uUrl, playlist.backupUrls)
+        // A stream on a host the source does not list (a CDN) cannot be moved.
+        if (IptvSourceFailover.rewrite(channel.streamUrl, candidates, candidates.first()) == null) return false
+        val next = IptvSourceFailover.next(candidates, activeSourceUrls[playlist.id] ?: candidates.firstOrNull())
+            ?: return false
+        if (next == candidates.first()) activeSourceUrls.remove(playlist.id) else activeSourceUrls[playlist.id] = next
+        System.err.println("IptvRepository: playback for ${playlist.id} moved to server ${candidates.indexOf(next)}")
+        return true
+    }
+
+    private suspend fun fetchChannelsFromSource(
     playlist: IptvPlaylistEntry,
     onProgress: (IptvLoadProgress) -> Unit
 ): List<IptvChannel> {
@@ -5451,15 +5794,15 @@ class IptvRepository @Inject constructor(
     )
 
     private data class XtreamLiveStream(
-        @SerializedName("stream_id") val streamId: Int? = null,
+        @SerializedName("stream_id") @JsonAdapter(LenientIntAdapter::class) val streamId: Int? = null,
         @SerializedName("num") val providerNumber: String? = null,
         val name: String? = null,
         @SerializedName("stream_icon") val streamIcon: String? = null,
         @SerializedName("epg_channel_id") val epgChannelId: String? = null,
         @SerializedName("category_id") val categoryId: String? = null,
         @SerializedName("container_extension") val containerExtension: String? = null,
-        @SerializedName("tv_archive") val tvArchive: Int? = null,
-        @SerializedName("tv_archive_duration") val tvArchiveDuration: Int? = null
+        @SerializedName("tv_archive") @JsonAdapter(LenientIntAdapter::class) val tvArchive: Int? = null,
+        @SerializedName("tv_archive_duration") @JsonAdapter(LenientIntAdapter::class) val tvArchiveDuration: Int? = null
     )
 
     data class VodCatalogSeed(
@@ -5472,25 +5815,26 @@ class IptvRepository @Inject constructor(
         val addedEpochSec: Long
     )
 
+    // Lenient field adapters: one oddly typed entry must not empty a provider's whole library.
     private data class XtreamVodStream(
-        @SerializedName("stream_id") val streamId: Int? = null,
-        val name: String? = null,
-        val year: String? = null,
-        @SerializedName("container_extension") val containerExtension: String? = null,
-        @SerializedName(value = "imdb", alternate = ["imdb_id", "imdbid"]) val imdb: String? = null,
-        @SerializedName(value = "tmdb", alternate = ["tmdb_id", "tmdbid"]) val tmdb: String? = null,
-        @SerializedName("category_id") val categoryId: String? = null,
-        @SerializedName("added") val added: String? = null
+        @SerializedName("stream_id") @JsonAdapter(LenientIntAdapter::class) val streamId: Int? = null,
+        @SerializedName("name") @JsonAdapter(LenientStringAdapter::class) val name: String? = null,
+        @SerializedName("year") @JsonAdapter(LenientStringAdapter::class) val year: String? = null,
+        @SerializedName("container_extension") @JsonAdapter(LenientStringAdapter::class) val containerExtension: String? = null,
+        @SerializedName(value = "imdb", alternate = ["imdb_id", "imdbid"]) @JsonAdapter(LenientStringAdapter::class) val imdb: String? = null,
+        @SerializedName(value = "tmdb", alternate = ["tmdb_id", "tmdbid"]) @JsonAdapter(LenientStringAdapter::class) val tmdb: String? = null,
+        @SerializedName("category_id") @JsonAdapter(LenientStringAdapter::class) val categoryId: String? = null,
+        @SerializedName("added") @JsonAdapter(LenientStringAdapter::class) val added: String? = null
     )
 
     private data class XtreamSeriesItem(
-        @SerializedName(value = "series_id", alternate = ["seriesid", "id"]) val seriesId: Int? = null,
-        val name: String? = null,
-        val year: String? = null,
-        @SerializedName(value = "imdb", alternate = ["imdb_id", "imdbid"]) val imdb: String? = null,
-        @SerializedName(value = "tmdb", alternate = ["tmdb_id", "tmdbid"]) val tmdb: String? = null,
-        @SerializedName("category_id") val categoryId: String? = null,
-        @SerializedName("last_modified") val lastModified: String? = null
+        @SerializedName(value = "series_id", alternate = ["seriesid", "id"]) @JsonAdapter(LenientIntAdapter::class) val seriesId: Int? = null,
+        @SerializedName("name") @JsonAdapter(LenientStringAdapter::class) val name: String? = null,
+        @SerializedName("year") @JsonAdapter(LenientStringAdapter::class) val year: String? = null,
+        @SerializedName(value = "imdb", alternate = ["imdb_id", "imdbid"]) @JsonAdapter(LenientStringAdapter::class) val imdb: String? = null,
+        @SerializedName(value = "tmdb", alternate = ["tmdb_id", "tmdbid"]) @JsonAdapter(LenientStringAdapter::class) val tmdb: String? = null,
+        @SerializedName("category_id") @JsonAdapter(LenientStringAdapter::class) val categoryId: String? = null,
+        @SerializedName("last_modified") @JsonAdapter(LenientStringAdapter::class) val lastModified: String? = null
     )
 
     private data class XtreamSeriesEpisode(
@@ -5625,7 +5969,59 @@ class IptvRepository @Inject constructor(
          */
         private val catalogFormatVersion = 1
 
+        /**
+         * The series index lives in a gzip file, not in SharedPreferences: a large
+         * provider (50k+ series) did not fit the old 50,000-entry prefs cap, so every
+         * fresh start normalised all titles again (~60 s of a core on a TV).
+         */
+        private val catalogDir: java.io.File? by lazy {
+            runCatching { context.cacheDir?.path }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { java.io.File(it, "iptv_series_catalog") }
+        }
+        private fun catalogFile(providerKey: String): java.io.File? =
+            catalogDir?.let { java.io.File(it, "catalog_${providerKey.hashCode()}.json.gz") }
+
+        private fun readCatalogFile(providerKey: String): ResolverPersistedCatalog? {
+            val file = catalogFile(providerKey) ?: return null
+            if (!file.isFile) return null
+            val persisted = try {
+                java.io.InputStreamReader(
+                    java.util.zip.GZIPInputStream(java.io.BufferedInputStream(file.inputStream())),
+                    Charsets.UTF_8
+                ).use { reader -> gson.fromJson(reader, ResolverPersistedCatalog::class.java) }
+            } catch (_: Throwable) { null }
+            if (persisted == null || persisted.formatVersion != catalogFormatVersion || persisted.entries.isNullOrEmpty()) {
+                runCatching { file.delete() }
+                return null
+            }
+            return persisted
+        }
+
+        private fun writeCatalogFile(providerKey: String, payload: ResolverPersistedCatalog) {
+            val dir = catalogDir ?: return
+            val target = catalogFile(providerKey) ?: return
+            val tmp = java.io.File(dir, target.name + ".tmp")
+            try {
+                dir.mkdirs()
+                java.io.OutputStreamWriter(
+                    java.util.zip.GZIPOutputStream(java.io.BufferedOutputStream(tmp.outputStream())),
+                    Charsets.UTF_8
+                ).use { writer -> gson.toJson(payload, writer) }
+                if (!tmp.renameTo(target)) {
+                    target.delete()
+                    if (!tmp.renameTo(target)) tmp.delete()
+                }
+                // The file replaces the legacy prefs copy, which was loaded into memory
+                // with every read of this preferences file.
+                runCatching { prefs.edit().remove(catalogPrefKey(providerKey)).apply() }
+            } catch (_: Throwable) {
+                runCatching { tmp.delete() }
+            }
+        }
+
         private fun readPersistedCatalog(providerKey: String): ResolverPersistedCatalog? {
+            readCatalogFile(providerKey)?.let { return it }
             val raw = try { prefs.getString(catalogPrefKey(providerKey), null) } catch (_: Exception) { null }
             if (raw.isNullOrBlank()) return null
             val persisted = try {
@@ -5646,7 +6042,14 @@ class IptvRepository @Inject constructor(
             providerKey: String,
             creds: XtreamCredentials
         ) {
-            loadCatalog(providerKey, creds, allowNetwork = true, forceRefresh = true)
+            // The warm-up runs every time the TV page loads its playlist. Rebuilding the
+            // index re-normalises every series title (regex heavy: about one core for tens
+            // of seconds on TV hardware) even when the series list has not changed, so
+            // only rebuild when the list on hand is newer than the index built from it.
+            loadCatalog(
+                providerKey, creds, allowNetwork = true, forceRefresh = false,
+                minCreatedAtMs = xtreamSeriesLoadedAtMs,
+            )
         }
 
         suspend fun prefetchSeriesInfo(
@@ -5965,12 +6368,14 @@ class IptvRepository @Inject constructor(
             providerKey: String,
             creds: XtreamCredentials,
             allowNetwork: Boolean,
-            forceRefresh: Boolean
+            forceRefresh: Boolean,
+            /** A cached index built before this time (the series list it reflects) is rebuilt. */
+            minCreatedAtMs: Long = 0L,
         ): ResolverCatalogIndex {
             // Fast path: check in-memory cache (no lock needed)
             val now = System.currentTimeMillis()
             val inMem = catalogMemory[providerKey]
-            if (!forceRefresh && inMem != null && now - inMem.createdAtMs < catalogTtlMs) return inMem
+            if (!forceRefresh && inMem != null && inMem.createdAtMs >= minCreatedAtMs && now - inMem.createdAtMs < catalogTtlMs) return inMem
 
             if (!allowNetwork) {
                 if (inMem != null) return inMem
@@ -5992,7 +6397,7 @@ class IptvRepository @Inject constructor(
                 // Re-check memory inside lock — another thread may have built it while we waited
                 val afterLockMem = catalogMemory[providerKey]
                 val lockNow = System.currentTimeMillis()
-                if (!forceRefresh && afterLockMem != null && lockNow - afterLockMem.createdAtMs < catalogTtlMs) {
+                if (!forceRefresh && afterLockMem != null && afterLockMem.createdAtMs >= minCreatedAtMs && lockNow - afterLockMem.createdAtMs < catalogTtlMs) {
                     System.err.println("[VOD-Resolver] loadCatalog: found in memory after lock wait (${afterLockMem.entries.size} entries)")
                     return@withLock afterLockMem
                 }
@@ -6003,7 +6408,7 @@ class IptvRepository @Inject constructor(
                     val persisted = readPersistedCatalog(providerKey)
                     if (persisted != null) {
                         stalePersisted = persisted
-                        if (lockNow - persisted.createdAtMs < catalogTtlMs) {
+                        if (persisted.createdAtMs >= minCreatedAtMs && lockNow - persisted.createdAtMs < catalogTtlMs) {
                             System.err.println("[VOD-Resolver] loadCatalog: building from persisted prefs (${persisted.entries.size} entries)")
                             val built = buildCatalogIndex(persisted.createdAtMs, persisted.entries)
                             catalogMemory[providerKey] = built
@@ -6051,16 +6456,16 @@ class IptvRepository @Inject constructor(
                 val built = buildCatalogIndex(lockNow, entries)
                 System.err.println("[VOD-Resolver] loadCatalog: buildCatalogIndex took ${System.currentTimeMillis() - buildStart}ms")
                 catalogMemory[providerKey] = built
-                // Persist to SharedPreferences in background — don't block resolution
-                if (entries.isNotEmpty() && entries.size <= 50_000) {
-                    runCatching {
-                        val payload = ResolverPersistedCatalog(
+                // Persist so the next process start loads the index instead of rebuilding it.
+                if (entries.isNotEmpty()) {
+                    writeCatalogFile(
+                        providerKey,
+                        ResolverPersistedCatalog(
                             formatVersion = catalogFormatVersion,
                             createdAtMs = lockNow,
                             entries = entries
                         )
-                        prefs.edit().putString(catalogPrefKey(providerKey), gson.toJson(payload)).apply()
-                    }
+                    )
                 }
                 built
             } }
@@ -6452,6 +6857,7 @@ class IptvRepository @Inject constructor(
          */
         fun clearAll() {
             catalogMemory.clear()
+            runCatching { catalogDir?.deleteRecursively() }
             synchronized(seriesNamesLock) { persistedSeriesNames.clear() }
             synchronized(resolvedLock) { resolvedMemory.clear() }
             synchronized(seriesBindingLock) { seriesBindingMemory.clear() }
@@ -7979,7 +8385,11 @@ class IptvRepository @Inject constructor(
      * this function exists for.
      */
     suspend fun warmVodCachesIfPossible() {
-        withContext(Dispatchers.IO) {
+        // Background priority: on a fresh start this normalises every series title of the
+        // provider (50k titles took ~60 s of a core on a TCL Android 14 TV) while the user
+        // is already browsing the TV page. It is a head start only, so it gets the CPU the
+        // UI leaves over.
+        withContext(vodWarmDispatcher) {
             if (!isVodSearchEnabled()) return@withContext
             val config = observeConfig().first()
             (activeStalkerVodPortals(config) + activeStalkerSeriesPortals(config))
@@ -8243,20 +8653,20 @@ class IptvRepository @Inject constructor(
             val downloadStart = System.currentTimeMillis()
             val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_vod_streams"
             val vod: List<XtreamVodStream> =
-                requestJson(
-                    url,
-                    TypeToken.getParameterized(List::class.java, XtreamVodStream::class.java).type,
-                    client = iptvHttpClient
-                ) ?: emptyList()
+                requestXtreamList(url, XtreamVodStream::class.java, client = iptvHttpClient) ?: emptyList()
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${vod.size} VOD streams in ${elapsed}ms")
 
             // 4. Swap into memory cache
             if (vod.isNotEmpty()) {
                 val writeTime = System.currentTimeMillis()
-                cachedXtreamVodStreams = vod
-                xtreamVodLoadedAtMs = writeTime
-                cachedVodIdIndex = buildVodIdIndex(vod)
+                // Another provider may have taken the single memory slot during
+                // the download; never file this provider's list under its key.
+                if (xtreamVodCacheKey == xtreamCacheKey(creds)) {
+                    cachedXtreamVodStreams = vod
+                    xtreamVodLoadedAtMs = writeTime
+                    cachedVodIdIndex = buildVodIdIndex(vod)
+                }
                 // 5. Persist to disk in background
                 runCatching { writeDiskCache(diskFile, writeTime, vod) }
                 System.err.println("[VOD-Cache] Saved VOD streams to disk cache")
@@ -8323,19 +8733,17 @@ class IptvRepository @Inject constructor(
             val downloadStart = System.currentTimeMillis()
             val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_series"
             val series: List<XtreamSeriesItem> =
-                requestJson(
-                    url,
-                    TypeToken.getParameterized(List::class.java, XtreamSeriesItem::class.java).type,
-                    client = iptvHttpClient
-                ) ?: emptyList()
+                requestXtreamList(url, XtreamSeriesItem::class.java, client = iptvHttpClient) ?: emptyList()
             val elapsed = System.currentTimeMillis() - downloadStart
             System.err.println("[VOD-Cache] Downloaded ${series.size} series in ${elapsed}ms")
 
             // 4. Swap into memory cache
             if (series.isNotEmpty()) {
                 val writeTime = System.currentTimeMillis()
-                cachedXtreamSeries = series
-                xtreamSeriesLoadedAtMs = writeTime
+                if (xtreamVodCacheKey == xtreamCacheKey(creds)) {
+                    cachedXtreamSeries = series
+                    xtreamSeriesLoadedAtMs = writeTime
+                }
                 // 5. Persist to disk
                 runCatching { writeDiskCache(diskFile, writeTime, series) }
                 System.err.println("[VOD-Cache] Saved series list to disk cache")
@@ -8936,17 +9344,21 @@ class IptvRepository @Inject constructor(
         channels: List<IptvChannel>
     ): LinkedHashMap<XtreamCredentials, MutableList<IptvChannel>> {
         val activePlaylistById = activePlaylists(config).associateBy { it.id }
-        val fallbackCreds = resolveXtreamCredentials(config)
+        val legacyCreds by lazy { resolveXtreamCredentials(config) }
+        val playlistCredentials = HashMap<String, XtreamCredentials?>()
         val result = LinkedHashMap<XtreamCredentials, MutableList<IptvChannel>>()
         channels.forEach { channel ->
             if (!isGuideAllowed(config, channel)) return@forEach
             if (resolveXtreamStreamId(channel) == null) return@forEach
             val playlistId = channel.id.substringBefore(':', missingDelimiterValue = "")
                 .takeIf { it.isNotBlank() }
-            val playlistCreds = playlistId
-                ?.let { activePlaylistById[it] }
-                ?.let { resolveXtreamCredentials(it) }
-            val creds = playlistCreds ?: fallbackCreds ?: return@forEach
+            val playlistCreds = playlistId?.let { id ->
+                if (id !in playlistCredentials) playlistCredentials[id] = activePlaylistById[id]?.let { resolveXtreamCredentials(it) }
+                playlistCredentials[id]
+            }
+            // Do not borrow credentials from an unrelated enabled playlist for a plain M3U row.
+            val creds = playlistCreds ?: resolveXtreamCredentials(channel.streamUrl)
+                ?: channel.id.takeIf { it.startsWith("xtream:") }?.let { legacyCreds } ?: return@forEach
             result.getOrPut(creds) { mutableListOf() }.add(channel)
         }
         return result
@@ -9122,18 +9534,36 @@ class IptvRepository @Inject constructor(
     private suspend fun <T> requestJson(
         url: String,
         type: Type,
-        client: OkHttpClient = iptvHttpClient
+        client: OkHttpClient = iptvHttpClient,
+        parser: ((java.io.Reader) -> T)? = null,
     ): T? = if (client === xtreamGuideHttpClient || client === xtreamCatchupGuideHttpClient) {
-        guideRequestBudget.request(url) { requestJsonUnbudgeted<T>(url, type, client, guideRequest = true) }
+        guideRequestBudget.request(url) { requestJsonUnbudgeted<T>(url, type, client, guideRequest = true, parser = parser) }
     } else {
-        requestJsonUnbudgeted(url, type, client)
+        requestJsonUnbudgeted(url, type, client, parser = parser)
     }
+
+    /**
+     * An Xtream catalog list (VOD, series, categories). Panels send a JSON array,
+     * but some send an object keyed by index (`{"0": {...}, "1": {...}}`), and one
+     * malformed entry must only drop that entry, not the provider's whole library.
+     */
+    private suspend fun <T> requestXtreamList(
+        url: String,
+        itemClass: Class<T>,
+        client: OkHttpClient = iptvHttpClient,
+    ): List<T>? = requestJson(
+        url,
+        TypeToken.getParameterized(List::class.java, itemClass).type,
+        client,
+        parser = { reader -> readLenientXtreamList(gson, reader, itemClass) },
+    )
 
     private suspend fun <T> requestJsonUnbudgeted(
         url: String,
         type: Type,
         client: OkHttpClient,
         guideRequest: Boolean = false,
+        parser: ((java.io.Reader) -> T)? = null,
     ): T? = suspendCancellableCoroutine { continuation ->
         val request = Request.Builder()
             .url(url)
@@ -9173,7 +9603,7 @@ class IptvRepository @Inject constructor(
                     }
                     try {
                         responseBody.charStream().use { reader ->
-                            val result = gson.fromJson<T>(reader, type)
+                            val result = if (parser != null) parser(reader) else gson.fromJson<T>(reader, type)
                             if (continuation.isActive) continuation.resume(result)
                         }
                     } catch (error: Throwable) {
@@ -9219,11 +9649,11 @@ class IptvRepository @Inject constructor(
                 val rawPreview = response.peekBody(512).string().replace('\n', ' ').trim()
                 // Strip HTML tags and CSS to produce a clean error message
                 val cleanPreview = rawPreview
-                    .replace(HTML_STYLE_REGEX, "")
-                    .replace(HTML_SCRIPT_REGEX, "")
-                    .replace(HTML_TAG_REGEX, " ")
-                    .replace(CSS_BRACE_REGEX, "")
-                    .replace(MULTI_SPACE_REGEX, " ")
+                    .replaceLiteral(HTML_STYLE_REGEX, "")
+                    .replaceLiteral(HTML_SCRIPT_REGEX, "")
+                    .replaceLiteral(HTML_TAG_REGEX, " ")
+                    .replaceLiteral(CSS_BRACE_REGEX, "")
+                    .replaceLiteral(MULTI_SPACE_REGEX, " ")
                     .trim()
                     .take(150)
                 val detail = when {
@@ -9390,7 +9820,7 @@ class IptvRepository @Inject constructor(
         @SerializedName("start_timestamp") val startTimestamp: String? = null,
         @SerializedName("stop_timestamp") val stopTimestamp: String? = null,
         @SerializedName("stream_id") val streamId: String? = null,
-        @SerializedName("has_archive") val hasArchive: Int? = null,
+        @SerializedName("has_archive") @JsonAdapter(LenientIntAdapter::class) val hasArchive: Int? = null,
         // Memoized window millis. @Transient so Gson ignores them; data class
         // copy() still carries them, so trim-then-build resolves timestamps
         // once per listing instead of twice (250k+ listings per full fetch).
@@ -10438,6 +10868,58 @@ class IptvRepository @Inject constructor(
             context.getSharedPreferences("arvio_iptv_prefs", android.content.Context.MODE_PRIVATE)
                 .getLong(xtreamServerOffsetKey(creds), 0L)
         }.getOrDefault(0L)
+    }
+
+    private val xtreamServerZones = ConcurrentHashMap<String, ZoneId>()
+    private val xtreamServerZoneChecked = ConcurrentHashMap<String, Long>()
+
+    private fun xtreamServerZoneKey(creds: XtreamCredentials): String =
+        "xtream_server_zone_${xtreamDiskCacheHash(creds)}"
+
+    private fun cachedXtreamServerZone(creds: XtreamCredentials): ZoneId? {
+        val key = xtreamServerZoneKey(creds)
+        xtreamServerZones[key]?.let { return it }
+        val stored = runCatching {
+            context.getSharedPreferences("arvio_iptv_prefs", android.content.Context.MODE_PRIVATE)
+                .getString(key, null)
+        }.getOrNull() ?: return null
+        return runCatching { ZoneId.of(stored) }.getOrNull()?.also { xtreamServerZones[key] = it }
+    }
+
+    /**
+     * Reads the panel's time zone from its account answer, at most once per
+     * provider every 12 hours. Failures are quiet: the candidates then fall
+     * back to the guide offset, the device zone and UTC.
+     */
+    private suspend fun ensureXtreamServerZone(creds: XtreamCredentials) {
+        val key = xtreamServerZoneKey(creds)
+        val now = System.currentTimeMillis()
+        val checkedAt = xtreamServerZoneChecked[key] ?: 0L
+        if (now - checkedAt < 12 * 60 * 60_000L) return
+        xtreamServerZoneChecked[key] = now
+        val zone = withContext(Dispatchers.IO) {
+            runCatching {
+                val url = "${creds.baseUrl}/player_api.php?username=${urlEncodeQuery(creds.username)}" +
+                    "&password=${urlEncodeQuery(creds.password)}"
+                val request = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", OkHttpProvider.userAgentOr(IPTV_USER_AGENT))
+                    .header("Accept", "application/json,*/*")
+                    .get()
+                    .build()
+                catchupProbeHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) null else parseXtreamServerZone(response.body?.string())
+                }
+            }.getOrNull()
+        } ?: return
+        xtreamServerZones[key] = zone
+        System.err.println("[IPTV-Catchup] panel time zone ${zone.id}")
+        runCatching {
+            context.getSharedPreferences("arvio_iptv_prefs", android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putString(key, zone.id)
+                .apply()
+        }
     }
 
     private fun xtreamServerOffsetKey(creds: XtreamCredentials): String =
@@ -11515,6 +11997,9 @@ class IptvRepository @Inject constructor(
                 drmProps["license_key"] = value.substringAfter('=').trim()
             value.startsWith("inputstream.adaptive.license_data=", ignoreCase = true) ->
                 drmProps["license_data"] = value.substringAfter('=').trim()
+            // Newer inputstream.adaptive notation: drm_legacy=<scheme>|<license> and drm={json}.
+            value.startsWith("inputstream.adaptive.drm", ignoreCase = true) ->
+                com.arflix.tv.util.KodiDrmProps.parse(value)?.let(drmProps::putAll)
 
             // ── HTTP headers ────────────────────────────────────────────
             value.startsWith("http-user-agent=", ignoreCase = true) ->
@@ -11642,8 +12127,8 @@ class IptvRepository @Inject constructor(
         val base = epgId?.takeIf { it.isNotBlank() } ?: name
         val normalizedBase = normalizeLooseKey(
             base
-                .replace(QUALITY_WORDS_REGEX, " ")
-                .replace(BRACKET_PAREN_REGEX, " ")
+                .replaceLiteral(QUALITY_WORDS_REGEX, " ")
+                .replaceLiteral(BRACKET_PAREN_REGEX, " ")
         )
         val normalizedGroup = normalizeLooseKey(group)
         return listOf(normalizedGroup, normalizedBase).filter { it.isNotBlank() }.joinToString(":")
@@ -11651,13 +12136,30 @@ class IptvRepository @Inject constructor(
 
     private fun normalizeChannelKey(value: String): String = value.trim().lowercase(Locale.US)
 
+    /** Lowercase, then keep only a-z and 0-9 (same result as removing `[^a-z0-9]`, without a regex). */
     private fun normalizeLooseKey(value: String): String {
-        return normalizeChannelKey(value).replace(NON_ALPHA_NUM_REGEX_INLINE, "")
+        val lower = normalizeChannelKey(value)
+        val out = StringBuilder(lower.length)
+        for (c in lower) if (c in 'a'..'z' || c in '0'..'9') out.append(c)
+        return out.toString()
     }
+
+    /**
+     * The large-list lookup of the last channel list, while that list is still alive.
+     * Every XMLTV parse of a 50k-channel playlist rebuilt it from scratch (about a
+     * second of regex work per parse on TV hardware, several times per guide load).
+     */
+    @Volatile
+    private var largeChannelKeyLookupCache: Pair<java.lang.ref.WeakReference<List<IptvChannel>>, java.lang.ref.SoftReference<Map<String, List<IptvChannel>>>>? = null
 
     private fun buildChannelKeyLookup(channels: List<IptvChannel>): Map<String, List<IptvChannel>> {
         if (channels.size > LargeIptvListChannelCount) {
-            return buildLargeChannelKeyLookup(channels)
+            largeChannelKeyLookupCache?.let { (listRef, mapRef) ->
+                if (listRef.get() === channels) mapRef.get()?.let { return it }
+            }
+            return buildLargeChannelKeyLookup(channels).also {
+                largeChannelKeyLookupCache = java.lang.ref.WeakReference(channels) to java.lang.ref.SoftReference(it)
+            }
         }
         val map = LinkedHashMap<String, MutableList<IptvChannel>>(channels.size * 8)
         channels.forEach { channel ->
@@ -11725,10 +12227,12 @@ class IptvRepository @Inject constructor(
 
             // Numeric API EPG IDs often differ from the XMLTV IDs. Keep the
             // country prefix, but let HD/FHD/SD/LQ variants share its schedule.
-            addNormalized(normalizeLooseKey(stripQualitySuffixes(name)))
-            if (tvgName.isNotBlank()) addNormalized(normalizeLooseKey(stripQualitySuffixes(tvgName)))
+            val nameOwner = normalizeLooseKey(stripQualitySuffixes(name))
+            val tvgOwner = if (tvgName.isNotBlank()) normalizeLooseKey(stripQualitySuffixes(tvgName)) else ""
+            addNormalized(nameOwner)
+            if (tvgName.isNotBlank()) addNormalized(tvgOwner)
             listOf(name, tvgName).filter { it.isNotBlank() }.forEach { raw ->
-                val owner = normalizeLooseKey(stripQualitySuffixes(raw))
+                val owner = if (raw === name) nameOwner else tvgOwner
                 val alias = normalizeLooseKey(stripQualitySuffixes(stripGuidePrefix(raw)))
                 if (alias.isNotBlank() && alias != owner) {
                     val previous = aliasOwners.putIfAbsent(alias, owner)
@@ -11841,9 +12345,9 @@ class IptvRepository @Inject constructor(
         if (cached != null) return cached
 
         val withoutBrackets = raw
-            .replace(BRACKET_CONTENT_REGEX, " ")
-            .replace(PAREN_CONTENT_REGEX, " ")
-            .replace(MULTI_SPACE_REGEX, " ")
+            .replaceLiteral(BRACKET_CONTENT_REGEX, " ")
+            .replaceLiteral(PAREN_CONTENT_REGEX, " ")
+            .replaceLiteral(MULTI_SPACE_REGEX, " ")
             .trim()
         val withoutPrefix = stripGuidePrefix(withoutBrackets)
         val afterPipe = withoutBrackets.substringAfterLast('|').trim()
@@ -11886,14 +12390,14 @@ class IptvRepository @Inject constructor(
     }
 
     private fun stripGuidePrefix(value: String): String {
-        return value.replace(GUIDE_PREFIX_REGEX, "").trim()
+        return value.replaceLiteral(GUIDE_PREFIX_REGEX, "").trim()
     }
 
     private fun stripQualitySuffixes(value: String): String {
         return value
             .lowercase(Locale.US)
-            .replace(QUALITY_SUFFIX_REGEX, "")
-            .replace(MULTI_SPACE_REGEX, " ")
+            .replaceLiteral(QUALITY_SUFFIX_REGEX, "")
+            .replaceLiteral(MULTI_SPACE_REGEX, " ")
             .trim()
     }
 
@@ -12554,13 +13058,13 @@ class IptvRepository @Inject constructor(
     // ── Private wire models for categories ──────────────────────────────────
 
     private data class XtreamVodCategoryWire(
-        @SerializedName("category_id") val categoryId: String? = null,
-        @SerializedName("category_name") val categoryName: String? = null
+        @SerializedName("category_id") @JsonAdapter(LenientStringAdapter::class) val categoryId: String? = null,
+        @SerializedName("category_name") @JsonAdapter(LenientStringAdapter::class) val categoryName: String? = null
     )
 
     private data class XtreamSeriesCategoryWire(
-        @SerializedName("category_id") val categoryId: String? = null,
-        @SerializedName("category_name") val categoryName: String? = null
+        @SerializedName("category_id") @JsonAdapter(LenientStringAdapter::class) val categoryId: String? = null,
+        @SerializedName("category_name") @JsonAdapter(LenientStringAdapter::class) val categoryName: String? = null
     )
 
     @Volatile
@@ -12570,7 +13074,11 @@ class IptvRepository @Inject constructor(
     @Volatile
     private var xtreamVodCategoriesLoadedAtMs: Long = 0L
     @Volatile
+    private var xtreamVodCategoriesOwner: String? = null
+    @Volatile
     private var xtreamSeriesCategoriesLoadedAtMs: Long = 0L
+    @Volatile
+    private var xtreamSeriesCategoriesOwner: String? = null
 
     private val vodCategoriesDiskCacheType: Type by lazy {
         TypeToken.getParameterized(XtreamDiskCache::class.java, XtreamVodCategoryWire::class.java).type
@@ -12590,6 +13098,14 @@ class IptvRepository @Inject constructor(
         allowNetwork: Boolean
     ): List<XtreamVodCategoryWire> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        // The in-memory slot holds one provider. With several playlists, the
+        // second one used to get the first one's categories back.
+        val owner = xtreamDiskCacheHash(creds)
+        if (xtreamVodCategoriesOwner != owner) {
+            cachedXtreamVodCategories = emptyList()
+            xtreamVodCategoriesLoadedAtMs = 0L
+            xtreamVodCategoriesOwner = owner
+        }
         if (cachedXtreamVodCategories.isNotEmpty() && now - xtreamVodCategoriesLoadedAtMs < xtreamVodCacheMs) {
             return@withContext cachedXtreamVodCategories
         }
@@ -12612,11 +13128,7 @@ class IptvRepository @Inject constructor(
             return@withContext items
         }
         val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_vod_categories"
-        val list: List<XtreamVodCategoryWire> = requestJson(
-            url,
-            TypeToken.getParameterized(List::class.java, XtreamVodCategoryWire::class.java).type,
-            client = xtreamLookupHttpClient
-        ) ?: emptyList()
+        val list: List<XtreamVodCategoryWire> = requestXtreamList(url, XtreamVodCategoryWire::class.java, client = xtreamLookupHttpClient) ?: emptyList()
         if (list.isNotEmpty()) {
             val ts = System.currentTimeMillis()
             cachedXtreamVodCategories = list
@@ -12631,6 +13143,14 @@ class IptvRepository @Inject constructor(
         allowNetwork: Boolean
     ): List<XtreamSeriesCategoryWire> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
+        // The in-memory slot holds one provider. With several playlists, the
+        // second one used to get the first one's categories back.
+        val owner = xtreamDiskCacheHash(creds)
+        if (xtreamSeriesCategoriesOwner != owner) {
+            cachedXtreamSeriesCategories = emptyList()
+            xtreamSeriesCategoriesLoadedAtMs = 0L
+            xtreamSeriesCategoriesOwner = owner
+        }
         if (cachedXtreamSeriesCategories.isNotEmpty() && now - xtreamSeriesCategoriesLoadedAtMs < xtreamVodCacheMs) {
             return@withContext cachedXtreamSeriesCategories
         }
@@ -12653,11 +13173,7 @@ class IptvRepository @Inject constructor(
             return@withContext items
         }
         val url = "${creds.baseUrl}/player_api.php?username=${creds.username}&password=${creds.password}&action=get_series_categories"
-        val list: List<XtreamSeriesCategoryWire> = requestJson(
-            url,
-            TypeToken.getParameterized(List::class.java, XtreamSeriesCategoryWire::class.java).type,
-            client = xtreamLookupHttpClient
-        ) ?: emptyList()
+        val list: List<XtreamSeriesCategoryWire> = requestXtreamList(url, XtreamSeriesCategoryWire::class.java, client = xtreamLookupHttpClient) ?: emptyList()
         if (list.isNotEmpty()) {
             val ts = System.currentTimeMillis()
             cachedXtreamSeriesCategories = list

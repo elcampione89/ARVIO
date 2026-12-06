@@ -3,11 +3,7 @@
 package com.arflix.tv.ui.screens.tv.live
 
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +30,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -278,6 +275,16 @@ private fun GuideProgrammeSummary(
         Text(listOfNotNull(programme?.let(::formatTimeWindow),
             channel?.genre?.name?.let(::formatGenreName), remainingLabel(programme).takeIf(String::isNotBlank)).joinToString("  ·  "),
             color = LiveColors.FgDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // How far into the programme we are, for anything on air now.
+        val played = programme?.let { liveProgrammeProgress(it, System.currentTimeMillis()) } ?: 0f
+        if (played > 0f) {
+            val accent = liveAccent()
+            Box(Modifier.width(220.dp).height(3.dp).testTag("live-programme-progress").drawBehind {
+                val radius = androidx.compose.ui.geometry.CornerRadius(size.height / 2f)
+                drawRoundRect(accent.copy(alpha = 0.18f), cornerRadius = radius)
+                drawRoundRect(accent.copy(alpha = 0.9f), size = size.copy(width = size.width * played), cornerRadius = radius)
+            })
+        }
         // A wrapping channel fallback needs only its content height. A weighted
         // description here would expand the preview and consume the guide below.
         val description = programme?.description.orEmpty()
@@ -434,13 +441,8 @@ private fun VideoCard(
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun LiveBug(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "live-bug")
-    val alpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.55f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "live-alpha",
-    )
+    // A steady dot: a pulsing one redrew the whole guide 60 times a second while
+    // nothing else moved, which kept weak TV GPUs busy and made scrolling stutter.
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
@@ -452,7 +454,6 @@ private fun LiveBug(modifier: Modifier = Modifier) {
         Box(
             modifier = Modifier
                 .size(8.dp)
-                .graphicsLayer { this.alpha = alpha }
                 .background(LiveColors.LiveRed, CircleShape),
         )
         Text(

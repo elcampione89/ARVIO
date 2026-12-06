@@ -161,10 +161,12 @@ fun EpgGrid(
     onVisibleChannelRange: (Int, Int) -> Unit = { _, _ -> },
     channelColumnWidthOverride: Dp? = null,
     playbackQuality: LivePlaybackQuality? = null,
-    categoryTitle: String = "All channels",
+    categoryTitle: String = "All Channels",
     sidebarOpen: Boolean = false,
     onBackToGroups: (() -> Unit)? = null,
     onOpenSearch: (() -> Unit)? = null,
+    /** Guide shows with a reminder (see [programmeReminderId]); marked with a small dot. */
+    remindedProgrammeIds: Set<String> = emptySet(),
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -756,7 +758,7 @@ fun EpgGrid(
                         .arvioDpadFocusGroup(enableFocusRestorer = false)
                 ) {
                     if (channels.isEmpty()) {
-                        item(key = "guide_empty_state") {
+                        item(key = "guide_empty_state", contentType = "EpgGrid.guide_empty_state") {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -795,21 +797,32 @@ fun EpgGrid(
                                 }
                             }
                         }
+                        // Keys by reference and results reused when equal: a guide refresh
+                        // publishes new-but-equal IptvNowNext objects, and Compose then kept
+                        // the old key and deep-compared the whole programme list on every
+                        // recomposition of every visible row (~15% of the main thread per
+                        // horizontal step on a TV).
+                        val previousRow = remember(ch.id) { arrayOfNulls<Any>(2) }
                         val rowGuide = remember(
                             ch.id,
-                            nowNext[ch.id],
-                            indexedGuideNowNext[ch.id],
+                            ByReference(nowNext[ch.id]),
+                            ByReference(indexedGuideNowNext[ch.id]),
                             clockTickMillis,
                         ) {
-                            mergeGuideSlices(nowNext[ch.id], indexedGuideNowNext[ch.id], clockTickMillis)
+                            val merged = mergeGuideSlices(nowNext[ch.id], indexedGuideNowNext[ch.id], clockTickMillis)
+                            val previous = previousRow[0] as IptvNowNext?
+                            (if (previous != null && merged == previous) previous else merged).also { previousRow[0] = it }
                         }
                         val rowPrograms = remember(
-                            rowGuide,
+                            ByReference(rowGuide),
                             windowStartMillis,
                             windowEndMillis,
                         ) {
-                            rowGuide?.let { programsInWindow(it, windowStartMillis, windowEndMillis) }
-                                ?: emptyList()
+                            @Suppress("UNCHECKED_CAST")
+                            val previous = previousRow[1] as List<IptvProgram>?
+                            (rowGuide?.let { programsInWindow(it, windowStartMillis, windowEndMillis) } ?: emptyList())
+                                .reuseIfEqual(previous)
+                                .also { previousRow[1] = it }
                         }
                         val hasFocusable = remember(ch, rowPrograms, clockTickMillis) {
                             hasFocusablePrograms(ch, rowPrograms, clockTickMillis)
@@ -928,6 +941,7 @@ fun EpgGrid(
                                     else -> stringResource(R.string.live_placeholder_no_guide_source)
                                 }
                                 ProgramsRow(
+                                    remindedProgrammeIds = remindedProgrammeIds,
                                     channel = ch,
                                     programs = rowPrograms,
                                     placeholderTitle = placeholderTitle,
@@ -1045,6 +1059,7 @@ private fun ProgramsRow(
     rowIdx: Int,
     focusRequesters: MutableMap<String, List<FocusRequester>>,
     focusTargets: MutableMap<String, List<ProgramFocusTarget>>,
+    remindedProgrammeIds: Set<String> = emptySet(),
 ) {
     val nowMillis = clockTickMillis
     val density = LocalDensity.current
@@ -1129,6 +1144,14 @@ private fun ProgramsRow(
                 val placementIsNow = placement.isNow(nowMillis)
                 val placementIsPast = placement.isPast(nowMillis)
                 key(placement.startMillis, placement.endMillis) {
+                    // The sticky-title shift only changes for the cell crossing the left
+                    // edge. Reading the scroll offset directly in every cell's layout
+                    // re-measured every programme of every visible row on each scroll
+                    // frame (95% janky horizontal steps on a TV); through derivedStateOf
+                    // only cells whose shift actually changes are invalidated.
+                    val contentShiftPx = remember(cellOffsetPx, maxShiftPx) {
+                        derivedStateOf { (hScrollOffsetPx() - cellOffsetPx).coerceIn(0f, maxShiftPx).toInt() }
+                    }
                     ProgramCell(
                         program = placement.program,
                         clockTickMillis = clockTickMillis,
@@ -1139,15 +1162,16 @@ private fun ProgramsRow(
                         focusable = isFocusable && epgMode,
                         renderContent = renderWindow.intersects(placement.startMin, placement.endMin),
                         isCatchupSupported = isCatchupSupported,
-                        contentStartOffsetPx = {
-                            (hScrollOffsetPx() - cellOffsetPx).coerceIn(0f, maxShiftPx).toInt()
-                        },
+                        isReminded = remindedProgrammeIds.isNotEmpty() &&
+                            programmeReminderId(channel.id, placement.program) in remindedProgrammeIds,
+                        contentStartOffsetPx = { contentShiftPx.value },
                         onClick = {
                             epgProgramActionTarget(
                                 program = placement.program,
                                 isPast = placementIsPast,
                                 isLive = placementIsNow,
                                 isCatchupSupported = isCatchupSupported,
+                                isPlaceholder = placement.isPlaceholder,
                             )?.let(onClick)
                         },
                         onFocused = { onFocused(placement.program) },
@@ -1279,10 +1303,12 @@ internal fun epgProgramActionTarget(
     isPast: Boolean,
     isLive: Boolean,
     isCatchupSupported: Boolean,
+    isPlaceholder: Boolean = false,
 ): IptvProgram? = when {
-    isPast && isCatchupSupported -> program
-    isLive -> program
-    else -> null
+    // A "Programming" filler has nothing to show or remind about.
+    isPlaceholder -> null
+    // Live and catch-up play; later shows and ones aired without catch-up open their details.
+    else -> program
 }
 
 private fun ProgramPlacement.isCatchupSupported(channel: EnrichedChannel, nowMillis: Long): Boolean {

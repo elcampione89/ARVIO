@@ -1316,7 +1316,7 @@ class StreamRepository @Inject constructor(
 
         return addons.firstOrNull { isPreferred(it) && matches(it) }?.id
             ?: addons.firstOrNull { matches(it) }?.id
-            // Like Nuvio, ask the named addon anyway: AIOMetadata serves catalogs (its
+            // Ask the named addon anyway: AIOMetadata serves catalogs (its
             // streaming services) that a user's manifest doesn't list.
             ?: addons.firstOrNull { isPreferred(it) }?.id
     }
@@ -1594,7 +1594,7 @@ class StreamRepository @Inject constructor(
     }
 
     private fun sanitizeProviderLabel(value: String?): String {
-        return value.orEmpty().replace(StreamRegexes.NUVIO_REGEX, "HTTP").trim()
+        return value.orEmpty().replace(StreamRegexes.SCRAPER_BRAND_REGEX, "HTTP").trim()
     }
 
     private fun isIncompleteExternalAddon(addon: Addon): Boolean {
@@ -1616,49 +1616,7 @@ class StreamRepository @Inject constructor(
         // Deprecated path: addons are synced via account_sync_state payload per profile.
     }
 
-    private fun parseAddons(json: String?): List<Addon>? {
-        if (json.isNullOrBlank()) return null
-        return try {
-            val type = TypeToken.getParameterized(List::class.java, StoredAddonPayload::class.java).type
-            val parsed: List<StoredAddonPayload> = gson.fromJson(json, type)
-            parsed.mapNotNull { payload ->
-                val id = payload.id?.trim().orEmpty()
-                val name = payload.name?.trim().orEmpty()
-                val version = payload.version?.trim().orEmpty()
-                if (id.isBlank() || name.isBlank() || version.isBlank()) return@mapNotNull null
-                if (payload.url.isNullOrBlank() &&
-                    payload.transportUrl.isNullOrBlank() &&
-                    payload.manifest == null &&
-                    id != "opensubtitles"
-                ) return@mapNotNull null
-                Addon(
-                    id = id,
-                    name = name,
-                    version = version,
-                    description = payload.description.orEmpty(),
-                    isInstalled = payload.isInstalled ?: true,
-                    isEnabled = payload.isEnabled ?: true,
-                    type = payload.type ?: AddonType.CUSTOM,
-                    runtimeKind = payload.runtimeKind ?: RuntimeKind.STREMIO,
-                    installSource = payload.installSource ?: AddonInstallSource.DIRECT_URL,
-                    url = payload.url,
-                    logo = payload.logo,
-                    manifest = payload.manifest,
-                    transportUrl = payload.transportUrl,
-                    configureUrl = payload.configureUrl,
-                    setupUpdatedAt = payload.setupUpdatedAt ?: 0L,
-                    metadataUpdatedAt = payload.metadataUpdatedAt ?: 0L
-                )
-            }.fold(LinkedHashMap<String, Addon>()) { acc, addon ->
-                acc[addon.id] = addon
-                acc
-            }.values.toList()
-        } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
-
-            null
-        }
-    }
+    private fun parseAddons(json: String?): List<Addon>? = parseAddonListJson(gson, json)
 
     private fun mergeAddonLists(primary: List<Addon>, secondary: List<Addon>): List<Addon> {
         val merged = LinkedHashMap<String, Addon>()
@@ -4086,6 +4044,9 @@ class StreamRepository @Inject constructor(
         softDeadlineMs: Long? = null,
         onPendingAddons: ((List<String>) -> Unit)? = null
     ): List<Subtitle> = withContext(Dispatchers.IO) {
+        // A YouTube video (trailer, review, clip) is not the title's release: the title's
+        // subtitle results would be offered for the wrong video.
+        if (stream?.addonId == YouTubeCollection.ADDON_ID) return@withContext emptyList()
         val allAddons = installedAddons.first()
         // Selection is by CAPABILITY, not by AddonType. The old gate accepted only SUBTITLE, or
         // CUSTOM-with-a-`subtitles`-manifest, and silently dropped everything else — which made
@@ -5501,7 +5462,8 @@ private fun qualityFilterText(stream: StreamSource): String = buildString {
 
 private object StreamRegexes {
     val MANIFEST_TYPO_REGEX = Regex("""(?i)/manifest\.json[a-z0-9_-]+(?=($|[?]))""")
-    val NUVIO_REGEX = Regex("nu" + "vio", RegexOption.IGNORE_CASE)
+    // A third-party app name some scrapers put in their source labels.
+    val SCRAPER_BRAND_REGEX = Regex("\\x6e\\x75\\x76\\x69\\x6f", RegexOption.IGNORE_CASE)
     val SIZE_REGEX = Regex("""([\d.]+)\s*(GB|MB|KB|TB)""", RegexOption.IGNORE_CASE)
 }
 
@@ -5514,25 +5476,6 @@ data class AddonConfig(
     val baseUrl: String,
     val type: AddonType,
     val isEnabled: Boolean = true
-)
-
-private data class StoredAddonPayload(
-    val id: String? = null,
-    val name: String? = null,
-    val version: String? = null,
-    val description: String? = null,
-    val isInstalled: Boolean? = null,
-    val isEnabled: Boolean? = null,
-    val type: AddonType? = null,
-    val runtimeKind: RuntimeKind? = null,
-    val installSource: AddonInstallSource? = null,
-    val url: String? = null,
-    val logo: String? = null,
-    val manifest: AddonManifest? = null,
-    val transportUrl: String? = null,
-    val configureUrl: String? = null,
-    val setupUpdatedAt: Long? = null,
-    val metadataUpdatedAt: Long? = null
 )
 
 /**

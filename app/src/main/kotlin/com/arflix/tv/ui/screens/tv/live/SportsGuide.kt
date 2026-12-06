@@ -1,5 +1,7 @@
 package com.arflix.tv.ui.screens.tv.live
 
+import com.arflix.tv.util.replaceLiteral
+
 import androidx.compose.runtime.Immutable
 import com.arflix.tv.data.model.IptvChannel
 import com.arflix.tv.data.model.IptvNowNext
@@ -17,6 +19,47 @@ internal data class SportsScheduleKey(val profileId: String?, val providerId: St
     val sourceVersion: Long, val excludedGroups: Set<String>, val epgBackfill: Boolean, val window: Long,
     val guideCoverage: Int = 0)
 internal data class SportsScheduleSnapshot(val key: SportsScheduleKey, val events: List<SportsGuideEvent>)
+/** Least time between two automatic sports scans once a schedule is showing. */
+internal const val SportsRescanGapMs = 5 * 60_000L
+
+internal data class SportsScanRequest(
+    val key: SportsScheduleKey,
+    val guide: Map<String, IptvNowNext>,
+    val refresh: Int,
+    val retryOnOpen: Int,
+) {
+    // The guide is the whole in-memory EPG, and a big playlist hands over a new copy
+    // every time a page of it arrives. Rescanning for each copy kept a TV busy scanning
+    // about half of the time. The key already changes when the guide grows a lot
+    // (guideCoverage), when the backfill ends, and every ten minutes (window), so a new
+    // copy alone is not a new request; the next request carries the newest guide.
+    override fun equals(other: Any?): Boolean = this === other || other is SportsScanRequest &&
+        key == other.key && refresh == other.refresh && retryOnOpen == other.retryOnOpen
+
+    override fun hashCode(): Int =
+        (key.hashCode() * 31 + refresh) * 31 + retryOnOpen
+}
+internal data class SportsScanResult(val request: SportsScanRequest, val events: List<SportsGuideEvent>)
+
+internal fun SportsScheduleKey.sameCatalogueScope(other: SportsScheduleKey): Boolean =
+    profileId == other.profileId && providerId == other.providerId &&
+        sourceVersion == other.sourceVersion && excludedGroups == other.excludedGroups
+
+internal fun SportsGuideEvent.isVisibleSportsResult(now: Long): Boolean =
+    hasChannels(now) && (isOnAir(now) || isScheduledNow(now) || programme.startUtcMillis > now)
+
+internal fun displaySportsCatalogue(
+    previous: List<SportsGuideEvent>,
+    incoming: List<SportsGuideEvent>,
+    complete: Boolean,
+    now: Long,
+): List<SportsGuideEvent> =
+    if (!complete && previous.any { it.isVisibleSportsResult(now) }) previous else incoming
+
+internal fun List<SportsGuideEvent>.filterSportsInstallations(allowed: Set<String>): List<SportsGuideEvent> {
+    if (none { event -> event.addonSources.any { it.installation !in allowed } }) return this
+    return map { event -> event.copy(addonSources = event.addonSources.filter { it.installation in allowed }) }
+}
 
 /**
  * A large playlist is indexed in stages. An empty in-memory guide therefore does
@@ -110,13 +153,15 @@ internal fun attachSportsArtwork(events: List<SportsGuideEvent>, artwork: List<S
 
 internal enum class GuideSport(val title: String, val asset: String, val terms: Regex) {
     FOOTBALL("Football", "football", Regex("\\b(football|soccer|premier league|champions league|la liga|eredivisie|bundesliga)\\b")),
-    BASKETBALL("Basketball", "basketball", Regex("\\b(basketball|nba|wnba|euroleague)\\b")),
+    BASKETBALL("Basketball", "basketball", Regex("\\b(basketball|nba|wnba|euroleague|ncaab|ncaam|ncaaw|college basketball|march madness)\\b")),
     F1("Formula 1", "motor_sports", Regex("\\b(f1|formula 1|formula one)\\b")),
     TENNIS("Tennis", "tennis", Regex("\\b(tennis|atp|wta|wimbledon)\\b")),
-    MMA("MMA", "fight", Regex("\\b(mma|ufc|bellator|pfl)\\b")),
-    BOXING("Boxing", "fight", Regex("\\b(boxing|boxen)\\b")),
-    AMERICAN_FOOTBALL("American football", "american_football", Regex("\\b(american football|nfl|ncaa football)\\b")),
-    CRICKET("Cricket", "cricket", Regex("\\b(cricket|t20|ipl)\\b")),
+    MMA("MMA", "fight", Regex("\\b(mma|ufc|bellator|pfl|cage warriors|ksw)\\b")),
+    BOXING("Boxing", "fight", Regex("(?<!kick )\\b(boxing|boxen)\\b")),
+    KICKBOXING("Kickboxing", "fight", Regex("\\b(kick ?boxing|muay thai|k-1|glory \\d+)\\b")),
+    WRESTLING("Wrestling", "fight", Regex("\\b(wrestling|wwe|aew|smackdown|njpw|wrestlemania|royal rumble|summerslam)\\b")),
+    AMERICAN_FOOTBALL("American football", "american_football", Regex("\\b(american football|nfl|ncaa football|ncaaf|college football|cfb)\\b")),
+    CRICKET("Cricket", "cricket", Regex("\\b(cricket|t20|t20i|odi|ipl|big bash|bbl|rcb|csk|kkr|srh|pbks|lsg)\\b")),
     BASEBALL("Baseball", "baseball", Regex("\\b(baseball|mlb)\\b")),
     HOCKEY("Ice hockey", "hockey", Regex("\\b(ice hockey|hockey|nhl)\\b")),
     MOTORSPORT("Motorsport", "motor_sports", Regex("\\b(motorsport|motor sports|motogp|nascar|indycar|superbike|formula e|rally)\\b")),
@@ -129,11 +174,22 @@ internal enum class GuideSport(val title: String, val asset: String, val terms: 
     ATHLETICS("Athletics", "other", Regex("\\b(athletics|track and field|diamond league)\\b")),
     VOLLEYBALL("Volleyball", "other", Regex("\\b(volleyball)\\b")),
     HANDBALL("Handball", "other", Regex("\\b(handball)\\b")),
+    TABLE_TENNIS("Table tennis", "other", Regex("\\b(table tennis|ping pong|ittf|wtt)\\b")),
+    BADMINTON("Badminton", "other", Regex("\\b(badminton|bwf)\\b")),
     OTHER("Other sports", "other", Regex("$^"));
 
     companion object {
-        private val priority = listOf(AMERICAN_FOOTBALL, AUSTRALIAN_FOOTBALL, BASKETBALL, F1, MOTORSPORT, TENNIS, MMA, BOXING,
-            CRICKET, BASEBALL, HOCKEY, RUGBY, GOLF, SNOOKER, DARTS, CYCLING, ATHLETICS, VOLLEYBALL, HANDBALL, FOOTBALL)
+        // Table tennis before tennis, kickboxing before boxing and MMA.
+        private val priority = listOf(AMERICAN_FOOTBALL, AUSTRALIAN_FOOTBALL, BASKETBALL, F1, MOTORSPORT, TABLE_TENNIS, TENNIS,
+            KICKBOXING, MMA, BOXING, WRESTLING, CRICKET, BASEBALL, HOCKEY, RUGBY, GOLF, SNOOKER, DARTS, CYCLING, ATHLETICS,
+            VOLLEYBALL, HANDBALL, BADMINTON, FOOTBALL)
+
+        /**
+         * The rail always lists these, most watched first, even on a day without games,
+         * so a sport never seems to be missing. Others show up only when they have games.
+         */
+        val railOrder = listOf(FOOTBALL, CRICKET, BASKETBALL, AMERICAN_FOOTBALL, BASEBALL, TENNIS, F1, HOCKEY, MMA, BOXING,
+            WRESTLING, KICKBOXING, GOLF, RUGBY, MOTORSPORT, VOLLEYBALL, TABLE_TENNIS, BADMINTON, CYCLING, DARTS)
         private val anySport by lazy { Regex(priority.joinToString("|") { it.terms.pattern }) }
         fun fromText(text: String): GuideSport? {
             val value = text.lowercase(Locale.ROOT)
@@ -145,7 +201,97 @@ internal enum class GuideSport(val title: String, val asset: String, val terms: 
     }
 }
 
-internal val nonEvent = Regex("\\b(highlights?|hoogtepunten|samenvatting|resumen|replay|re-?run|classic|news|magazine|review|preview|cancelled|canceled|postponed|abandoned|sendepause|off air|no signal|best of|teleshopping|infomercial|documentary)\\b", RegexOption.IGNORE_CASE)
+/**
+ * Playlist guides fill event channels with placeholders between games: "ENDED | ...",
+ * "Next | ...", "- NO EVENT STREAMING -", "24/7 ...". Those are not games.
+ */
+internal val guidePlaceholder = Regex(
+    "^\\W*(end(ed)?|finished|full ?time|next|up ?next|coming up|upcoming|starts? (at|soon)|no event|offline|closed)\\b|\\bno (live )?events?\\b|\\b24/7\\b|\\bevent (starts|begins)\\b|@\\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?\\s+\\d{1,2}\\b|\\|\\s*all\\s*\\||\\b8k exclusive\\b|\\(\\d{4}-\\d{2}-\\d{2}[ t]\\d{1,2}:\\d{2}",
+    RegexOption.IGNORE_CASE)
+
+/** Event channels that are parked between games ("NO EVENT STREAMING", "No event"). */
+internal val sportsPlaceholderChannel = Regex("\\bno (live )?events?\\b|\\bno stream", RegexOption.IGNORE_CASE)
+
+private val channelPrefix = Regex("^\\s*[a-z]{2,3}\\s*[:|]\\s*", RegexOption.IGNORE_CASE)
+private val channelQuality = Regex("\\b(hd|fhd|uhd|sd|4k|8k|hevc|raw|backup)\\b", RegexOption.IGNORE_CASE)
+private val nonWord = Regex("[^\\p{L}\\p{N}]+")
+private val leadingZeros = Regex("\\b0+(\\d)")
+private fun channelText(value: String) = value.replaceLiteral(channelPrefix, "").replaceLiteral(channelQuality, " ")
+    .lowercase(Locale.ROOT).replaceLiteral(nonWord, " ").replace(leadingZeros, "$1").trim()
+
+/**
+ * A guide that only repeats the channel's own name ("IT: CHAMPIONS LEAGUE INFINITY 1 HD",
+ * "BE: DAZN LIVE EVENT 11" on "DAZN LIVE EVENT 11", "Eleven Sport Cricket Live + Replica"
+ * on "IT: Eleven Sport Cricket") is not a game.
+ */
+internal fun sportsTitleIsChannelName(title: String, channelName: String): Boolean {
+    val a = channelText(title)
+    val b = channelText(channelName)
+    if (a.isEmpty() || b.isEmpty()) return false
+    return a == b || (b.length >= 8 && a.startsWith("$b ")) || (a.length >= 8 && b.startsWith("$a "))
+}
+
+private val channelMatchup = Regex("\\s(?:vs?\\.?|versus|@)\\s", RegexOption.IGNORE_CASE)
+private val stopWords = setOf("the", "and", "live", "vs", "fc", "sc", "university", "state", "college")
+private fun teamWords(value: String) = channelText(value).split(' ').filter { it.length >= 3 && it !in stopWords }.toSet()
+private val channelNumber = Regex("^(?:\\d{1,3}\\s*[-.:]?\\s+)(?=\\p{L})")
+private val channelTail = Regex("\\s*(?:[(\\[|]|\\s@\\s|\\s-\\s|\\s\\d{1,2}[:.h]\\d{2}\\b).*$", RegexOption.IGNORE_CASE)
+private val channelTailQuality = Regex("(?:\\s+(?:hd|fhd|uhd|sd|4k|8k|hevc|raw|backup|ᴿᴬᵂ|ᴴᴰ|ᶠᴴᴰ|ᵁᴴᴰ))+\\s*$", RegexOption.IGNORE_CASE)
+
+/**
+ * The game an event channel is named after: "US: VTSU_Castleton vs Eastern Nazarene" ->
+ * "VTSU Castleton vs Eastern Nazarene". Null for channels that do not name one game, also
+ * for a lone "V" in a brand ("SWE| V SPORT EXTRA"): both sides must name a team.
+ */
+internal fun sportsChannelMatchup(channelName: String): String? {
+    val plain = channelName.replace('_', ' ').trim()
+    val split = channelMatchup.find(plain) ?: return null
+    val left = plain.substring(0, split.range.first)
+        .substringAfterLast('|').substringAfterLast('·').substringAfterLast(':').trim()
+        .replace(channelNumber, "").trim()
+    val right = plain.substring(split.range.last + 1)
+        .replace(channelTail, "").replace(channelTailQuality, "").trim()
+    if (teamWords(left).isEmpty() || teamWords(right).isEmpty()) return null
+    return "$left vs $right"
+}
+
+/**
+ * An event channel named after one game ("VTSU_Castleton vs Eastern") whose guide shows
+ * another game ("Sharjah vs Dubai") carries the game in its name; its guide is a shared
+ * listing. That guide title must not be offered on this channel.
+ */
+internal fun sportsChannelNamesOtherEvent(title: String, channelName: String): Boolean {
+    val named = sportsChannelMatchup(channelName) ?: return false
+    val channelWords = teamWords(named)
+    return channelWords.none { it in teamWords(title) }
+}
+
+private val listingMarker = Regex("\\|\\s*all\\s*\\||\\b8k exclusive\\b", RegexOption.IGNORE_CASE)
+private val listingMatchup = Regex("\\s(?:vs?\\.?|versus|[-–—])\\s", RegexOption.IGNORE_CASE)
+private val listingSportCode = Regex("^[a-z]{2,3}\\s*:\\s*([a-z]{2,4})$", RegexOption.IGNORE_CASE)
+private val listingSportCodes = mapOf("soc" to "soccer", "fut" to "soccer", "bkb" to "basketball", "bsk" to "basketball",
+    "hoc" to "hockey", "hky" to "hockey", "ten" to "tennis", "cri" to "cricket", "crk" to "cricket", "rug" to "rugby",
+    "nfl" to "nfl", "nba" to "nba", "nhl" to "nhl", "mlb" to "mlb", "mma" to "mma", "box" to "boxing")
+
+/**
+ * Some providers list the game on their event channels between labels:
+ * "Live | China - Great Britain | all | 8K EXCLUSIVE | ES: SOC". The game is the
+ * matchup part. A listing without a matchup stays a placeholder (see [guidePlaceholder]).
+ */
+internal fun sportsListingProgramme(programme: IptvProgram): IptvProgram {
+    val title = programme.title
+    // Runs for every guide row of a big playlist: skip the regex for ordinary titles.
+    if ((title.indexOf('|') < 0 && !title.contains("8k", ignoreCase = true)) || !listingMarker.containsMatchIn(title)) return programme
+    val parts = programme.title.split('|').map { it.trim() }.filter { it.isNotEmpty() }
+    val game = parts.firstOrNull { listingMatchup.containsMatchIn(it) } ?: return programme
+    val sport = parts.firstNotNullOfOrNull { part ->
+        listingSportCode.find(part)?.groupValues?.get(1)?.lowercase(Locale.ROOT)?.let { listingSportCodes[it] }
+    }
+    return programme.copy(title = game, category = listOfNotNull(programme.category, sport).joinToString(" ").ifBlank { null })
+}
+
+internal val nonEvent = Regex("\\b(highlights?|hoogtepunten|samenvatting|resumen|replay|replica|herhaling|wiederholung|repeticion|repetición|rediffusion|re-?run|classic|news|magazine|review|preview|cancelled|canceled|postponed|abandoned|sendepause|off air|no signal|best of|teleshopping|infomercial|documentary)\\b", RegexOption.IGNORE_CASE)
+private val collegeRanking = Regex("(^|[\\s|:])#\\d{1,2}\\s+\\p{L}")
 private val eventMatchup = Regex("\\s+(?:vs?\\.?|versus|at|[-–—])\\s+", RegexOption.IGNORE_CASE)
 private val liveEventCue = Regex("\\b(live|on air|match|game|race|grand prix|qualifying|tournament|coverage|championship|event)\\b", RegexOption.IGNORE_CASE)
 private val genericSportsChannel = Regex("\\b(sports?|espn|eurosport|dazn|bein sports?|sky sports?|bt sports?|tnt sports?|fox sports?|supersports?|sportsnet|star sports?|eleven sports?|willow)\\b", RegexOption.IGNORE_CASE)
@@ -187,11 +333,44 @@ internal class SportsEventIndex {
         add(event.sport, event.identity, event.programme, event.channels, event.schedules, event.competition, event.channelOnly, event.artwork)
     }
     fun add(sport: GuideSport, identity: String, programme: IptvProgram, channel: IptvChannel, competition: String?) {
+        if (sportsPlaceholderChannel.containsMatchIn(channel.name)) return
+        val named = sportsChannelMatchup(channel.name)
+        if (named != null) {
+            // An event channel named after a game shows that game. Its guide often lists a
+            // different one (a shared listing for all event channels); dropping those channels
+            // took most live games off the page, so the name wins over the guide title.
+            if (sportsChannelNamesOtherEvent(programme.title, channel.name)) addNamedEvent(named, programme, channel)
+            else add(sport, identity, programme, listOf(channel), null, competition)
+            return
+        }
+        if (sportsTitleIsChannelName(programme.title, channel.name)) return
         add(sport, identity, programme, listOf(channel), null, competition)
     }
     fun addChannelOnly(sport: GuideSport, programme: IptvProgram, channel: IptvChannel) {
+        if (sportsPlaceholderChannel.containsMatchIn(channel.name)) return
+        val named = sportsChannelMatchup(channel.name)
+        if (named != null) {
+            addNamedEvent(named, programme, channel)
+            return
+        }
         add(sport, sportsEventIdentity(programme.title), programme, listOf(channel), null, null,
             channelOnly = true, artwork = channel.logo)
+    }
+    // One game per named channel: the slot on air now, else the next one. Its guide repeats
+    // the shared listing all day, and each later slot would add the same game again.
+    private class Named(val title: String, val sport: GuideSport, val programme: IptvProgram, val channel: IptvChannel)
+    private val named = linkedMapOf<String, Named>()
+    private fun addNamedEvent(title: String, programme: IptvProgram, channel: IptvChannel) {
+        val old = named[channel.id]
+        if (old != null && old.programme.startUtcMillis <= programme.startUtcMillis) return
+        // The shared listing's sport says nothing about this channel's game.
+        val sport = GuideSport.fromText("${channel.group} ${channel.name}") ?: GuideSport.OTHER
+        named[channel.id] = Named(title, sport, programme.copy(title = title, description = null, artworkUrl = null), channel)
+    }
+    private fun flushNamed() {
+        if (named.isEmpty()) return
+        named.values.forEach { add(it.sport, sportsEventIdentity(it.title), it.programme, listOf(it.channel), null, null) }
+        named.clear()
     }
     private fun add(sport: GuideSport, identity: String, programme: IptvProgram,
         channels: List<IptvChannel>, schedules: Map<String, IptvProgram>?, competition: String?,
@@ -213,7 +392,10 @@ internal class SportsEventIndex {
         entry.artwork = entry.artwork ?: programme.artworkUrl ?: artwork
         entry.competition = entry.competition ?: competition
     }
-    fun events(): List<SportsGuideEvent> = groups.values.flatMap { group -> group.map { it.snapshot() } }
+    fun events(): List<SportsGuideEvent> {
+        flushNamed()
+        return groups.values.flatMap { group -> group.map { it.snapshot() } }
+    }
 }
 
 /** XMLTV variants share programme text. Classify it once per scan, with bounded memory. */
@@ -221,22 +403,37 @@ internal class SportsProgrammeResolver {
     data class Metadata(val sport: GuideSport, val identity: String, val competition: String?)
     private data class Key(val title: String, val category: String?, val fallback: GuideSport?)
     private val cache = object : LinkedHashMap<Key, Metadata?>(512, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Metadata?>?) = size > 4096
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Metadata?>?) = size > 32_768
     }
     fun resolve(programme: IptvProgram, fallback: GuideSport?): Metadata? {
         val key = Key(programme.title, programme.category, fallback)
-        if (cache.containsKey(key)) return cache[key]
-        val metadata = if (nonEvent.containsMatchIn(programme.title)) null else {
+        val metadata = if (cache.containsKey(key)) cache[key] else classify(programme, fallback).also { cache[key] = it }
+        // A team game is over in a few hours. A guide block of half a day or more with a
+        // matchup title is an event channel's placeholder, not a game on now.
+        return metadata?.takeUnless {
+            (it.sport in timedTeamSports || (it.sport == GuideSport.OTHER && eventMatchup.containsMatchIn(programme.title))) &&
+                programme.endUtcMillis - programme.startUtcMillis >= 6 * 60 * 60_000L
+        }
+    }
+    private fun classify(programme: IptvProgram, fallback: GuideSport?): Metadata? {
+        val metadata = if (nonEvent.containsMatchIn(programme.title) || guidePlaceholder.containsMatchIn(programme.title)) null else {
             val text = "${programme.category.orEmpty()} ${programme.title}"
             // Channel genre alone does not make advertising or downtime a sporting event.
             (GuideSport.fromText(text) ?: fallback?.takeIf {
                 eventMatchup.containsMatchIn(programme.title) ||
                     (it == GuideSport.OTHER && liveEventCue.containsMatchIn(programme.title))
+            }?.let { sport ->
+                // "#8 Tennessee vs #1 Ohio State": poll rankings are US college sport, not
+                // soccer, even on a channel filed under Football.
+                if (sport == GuideSport.FOOTBALL && collegeRanking.containsMatchIn(programme.title)) GuideSport.AMERICAN_FOOTBALL else sport
             })
                 ?.let { Metadata(it, sportsEventIdentity(programme.title), competition(text)) }
         }
-        cache[key] = metadata
         return metadata
+    }
+    private companion object {
+        val timedTeamSports = setOf(GuideSport.FOOTBALL, GuideSport.BASKETBALL, GuideSport.AMERICAN_FOOTBALL, GuideSport.BASEBALL,
+            GuideSport.HOCKEY, GuideSport.RUGBY, GuideSport.AUSTRALIAN_FOOTBALL, GuideSport.VOLLEYBALL, GuideSport.HANDBALL)
     }
 }
 
@@ -246,7 +443,7 @@ internal fun retainSportsEventOrder(previous: List<SportsGuideEvent>, incoming: 
 }
 
 internal fun sportsProgrammeKey(programme: IptvProgram): String =
-    "${programme.title.trim().lowercase(Locale.ROOT).replace(space, " ")}|${programme.startUtcMillis}|${programme.endUtcMillis}"
+    "${programme.title.trim().lowercase(Locale.ROOT).replaceLiteral(space, " ")}|${programme.startUtcMillis}|${programme.endUtcMillis}"
 
 internal fun buildSportsGuideEvents(
     channels: List<IptvChannel>,
@@ -265,21 +462,24 @@ internal fun accumulateSportsGuideEvents(
     channels: List<IptvChannel>, guide: Map<String, IptvNowNext>, now: Long,
     events: SportsEventIndex, zone: ZoneId = ZoneId.systemDefault(),
     resolver: SportsProgrammeResolver = SportsProgrammeResolver(),
+    indexedStarts: Map<String, Set<Long>> = emptyMap(),
 ) {
     val end = Instant.ofEpochMilli(now).atZone(zone).toLocalDate().plusDays(2)
         .atStartOfDay(zone).toInstant().toEpochMilli()
     for (channel in channels) {
         val slice = guide[channel.id] ?: continue
         val fallback = sportsChannelSport("${channel.group} ${channel.name}")
-        val programmes = (listOfNotNull(slice.now, slice.next, slice.later) + slice.upcoming)
+        val starts = indexedStarts[channel.id]
+        val programmes = sportsUpcomingProgrammes(slice).map(::sportsListingProgramme)
             .distinctBy { Triple(it.title, it.startUtcMillis, it.endUtcMillis) }
         for (programme in programmes) {
-            if (programme.endUtcMillis <= now || programme.startUtcMillis >= end ||
+            if (starts?.contains(programme.startUtcMillis) == true ||
+                programme.endUtcMillis <= now || programme.startUtcMillis >= end ||
                 programme.endUtcMillis <= programme.startUtcMillis || programme.title.isBlank()) continue
             val meta = resolver.resolve(programme, fallback)
             if (meta != null) events.add(meta.sport, meta.identity, programme, channel, meta.competition)
             else if (allowsChannelOnlyFallback(programme, fallback) && programme.isLive(now) &&
-                !nonEvent.containsMatchIn(programme.title)) {
+                !nonEvent.containsMatchIn(programme.title) && !guidePlaceholder.containsMatchIn(programme.title)) {
                 // Providers often classify a channel as Football, ESPN, or Sports
                 // while the current EPG entry contains only a show name. Keep the
                 // live source discoverable without inventing a fixture.
@@ -289,8 +489,25 @@ internal fun accumulateSportsGuideEvents(
     }
 }
 
+/**
+ * When a growing guide should trigger a new sports scan. Small guides rescan every 64
+ * channels; large ones only each time they grow by about half, so a 50,000-channel
+ * playlist that fills its guide in the background is scanned a handful of times
+ * instead of hundreds.
+ */
+internal fun sportsGuideSizeBucket(size: Int): Int {
+    if (size < 1024) return size / 64
+    val top = Integer.highestOneBit(size)
+    return 16 + 2 * Integer.numberOfTrailingZeros(top) + if (size and (top shr 1) != 0) 1 else 0
+}
+
+internal fun sportsUpcomingProgrammes(slice: IptvNowNext): List<IptvProgram> =
+    listOfNotNull(slice.now, slice.next, slice.later) + slice.upcoming
+
 @Immutable
-internal data class SportsGuideRow(val id: String, val title: String, val events: List<SportsGuideEvent>)
+internal data class SportsGuideRow(val id: String, val title: String, val events: List<SportsGuideEvent>,
+    // How many games the row stands for; a row can show fewer cards than that (see SPORTS_ROW_CAP).
+    val total: Int = events.size)
 
 /**
  * Compose requires keys to be unique within each lazy container. Provider data

@@ -1,6 +1,7 @@
 import { isUncachedDebridStream } from './debrid';
 import { playbackPlan } from './streamCompatibility';
 import { compareForBrowser } from './sourceRank';
+import { unreliableSourceCheck } from './sourceReliability';
 import type { StreamSource } from './types';
 
 /**
@@ -21,13 +22,19 @@ export function browserAutoplayCandidates(streams: StreamSource[], excluded = ne
   const seen = new Set<string>();
   const methodRank = { direct: 0, remux: 1, transcode: 2 };
   const resRank = { fhd: 0, hd: 1, other: 2 };
+  const unreliable = unreliableSourceCheck();
   return streams.filter(s => {
     const url = s.originalUrl ?? s.url;
     if (!s.url || !url || seen.has(url) || excluded.has(url) || isUncachedDebridStream(s) || playbackPlan(s).route !== 'here') return false;
     if (autoplayResolution(s) === 'other') return false;
     seen.add(url); return true;
-  }).sort((a, b) =>
-    methodRank[playbackPlan(a).method] - methodRank[playbackPlan(b).method]
-    || resRank[autoplayResolution(a)] - resRank[autoplayResolution(b)]
-    || compareForBrowser(a, b));
+  })
+    // Families that keep failing on this device go last (see sourceReliability). Then, for
+    // the panel build: direct play before remux before transcode, and 1080p before 720p.
+    .map((stream) => ({ stream, unreliable: unreliable(stream) ? 1 : 0 }))
+    .sort((a, b) => (a.unreliable - b.unreliable)
+      || methodRank[playbackPlan(a.stream).method] - methodRank[playbackPlan(b.stream).method]
+      || resRank[autoplayResolution(a.stream)] - resRank[autoplayResolution(b.stream)]
+      || compareForBrowser(a.stream, b.stream))
+    .map((entry) => entry.stream);
 }

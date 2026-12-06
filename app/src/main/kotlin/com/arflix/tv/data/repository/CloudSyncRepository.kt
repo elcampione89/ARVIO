@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -213,9 +214,7 @@ class CloudSyncRepository @Inject constructor(
         for (rawKey in obj.keys()) {
             val entryObj = obj.optJSONObject(rawKey) ?: continue
             val manifestObj = entryObj.optJSONObject("manifest") ?: continue
-            val manifest = runCatching {
-                gson.fromJson(manifestObj.toString(), com.arflix.tv.data.model.AddonManifest::class.java)
-            }.getOrNull() ?: continue
+            val manifest = parseAddonManifestJson(gson, manifestObj.toString()) ?: continue
             val updatedAt = entryObj.optLong("metadataUpdatedAt", entryObj.optLong("updatedAt", 0L))
             val key = normalizeAddonUrlKey(rawKey).ifBlank { rawKey }
             if (key.isNotBlank()) result[key] = AddonManifestCacheEntry(manifest, updatedAt)
@@ -255,6 +254,45 @@ class CloudSyncRepository @Inject constructor(
     @Volatile
     var isPushDirty: Boolean = false
         private set
+
+    private val remoteRevision = RemoteRevisionTracker()
+
+    /**
+     * The account document as downloaded during the current push or pull. One push used to
+     * download it twice and one pull up to three times (payload, local rank check, settings
+     * merge), which made account-sync-pull the largest server cost by far. Only touched under
+     * [cloudSyncMutex]; every push and pull clears it when it starts, and a successful upload
+     * clears it, so nothing older than the running operation is ever reused.
+     */
+    private var operationRemotePayload: String? = null
+    private var operationRemotePayloadLoaded = false
+
+    private fun forgetOperationRemotePayload() {
+        operationRemotePayload = null
+        operationRemotePayloadLoaded = false
+    }
+
+    private suspend fun loadRemotePayloadForOperation(): Result<String?> {
+        if (operationRemotePayloadLoaded) return Result.success(operationRemotePayload)
+        val result = authRepository.loadAccountSyncPayload()
+        result.onSuccess {
+            operationRemotePayload = it
+            operationRemotePayloadLoaded = true
+        }
+        return result
+    }
+
+    /**
+     * True when another device saved the account document since the last check. Costs one tiny
+     * request and downloads nothing; a failed read is never reported as a change.
+     */
+    suspend fun remoteChangedSinceLastCheck(): Boolean =
+        remoteRevision.observe(authRepository.getAccountSyncRevision().getOrNull())
+
+    /** Call after this device pulled, so that pull is not mistaken for another device's save. */
+    suspend fun rememberRemoteRevision() {
+        remoteRevision.rebase(authRepository.getAccountSyncRevision().getOrNull())
+    }
 
     fun markLocalStateDirty() {
         val dirtyAt = System.currentTimeMillis()
@@ -374,6 +412,14 @@ class CloudSyncRepository @Inject constructor(
         val showLoadingStats: Boolean? = null,
         // Older clients omit this field; do not reset an opted-in TV on restore.
         val showAddonStreamDetails: Boolean? = null,
+        /** Seek-bar thumbnails (default on). Null from older clients keeps the local choice. */
+        val seekThumbnailsEnabled: Boolean? = null,
+        /** Second-choice audio language ("Off" = none). Null from older clients keeps the local choice. */
+        val secondaryAudioLanguage: String? = null,
+        /** Switch to the next source when one fails (default on). Null from older clients keeps the local choice. */
+        val autoSourceFailover: Boolean? = null,
+        /** Open streams in another video app (default off). Null from older clients keeps the local choice. */
+        val externalPlayer: Boolean? = null,
         val spoilerBlurEnabled: Boolean = false,
         val volumeBoostDb: Int = 0,
         val includeSpecials: Boolean = false,
@@ -396,7 +442,21 @@ class CloudSyncRepository @Inject constructor(
          * approvals sync; each device records the titles they list as its catalogs load. Null
          * from older clients, which must not clear approvals.
          */
-        val kidsCatalogApprovals: List<String>? = null
+        val kidsCatalogApprovals: List<String>? = null,
+        /** The Music tab's addons and the user's liked songs, favourites and playlists (JSON). Null keeps local. */
+        val musicAddonsJson: String? = null,
+        val musicCollectionsJson: String? = null,
+        /** The Music tab's listening history and searches, for its recommendations (JSON). Null keeps local. */
+        val musicTasteJson: String? = null,
+        /** Followed sports teams and leagues (JSON). Null from older clients keeps the local list. */
+        val sportsFollowsJson: String? = null,
+        // Appearance/player toggles that used to stay on one device. Null (older clients, or never
+        // set here) keeps the local value.
+        val smoothScrolling: Boolean? = null,
+        val comingUpOnHome: Boolean? = null,
+        val autoSkipIntro: Boolean? = null,
+        val autoSkipOutro: Boolean? = null,
+        val audioNormalization: Boolean? = null,
     )
 
     // ── DataStore key helpers ──
@@ -431,6 +491,14 @@ class CloudSyncRepository @Inject constructor(
         profileManager.profileBooleanKeyFor(profileId, "show_loading_stats")
     private fun spoilerBlurKeyFor(profileId: String) =
         profileManager.profileBooleanKeyFor(profileId, "spoiler_blur")
+    private fun seekThumbnailsKeyFor(profileId: String) =
+        profileManager.profileBooleanKeyFor(profileId, com.arflix.tv.ui.screens.player.preview.SEEK_THUMBNAILS_PREF)
+    private fun secondaryAudioLanguageKeyFor(profileId: String) =
+        profileManager.profileStringKeyFor(profileId, com.arflix.tv.ui.screens.player.SECONDARY_AUDIO_LANGUAGE_PREF)
+    private fun autoSourceFailoverKeyFor(profileId: String) =
+        profileManager.profileBooleanKeyFor(profileId, com.arflix.tv.ui.screens.player.AUTO_SOURCE_FAILOVER_PREF)
+    private fun externalPlayerKeyFor(profileId: String) =
+        profileManager.profileBooleanKeyFor(profileId, com.arflix.tv.ui.screens.player.EXTERNAL_PLAYER_PREF)
     private fun volumeBoostDbKeyFor(profileId: String) =
         profileManager.profileStringKeyFor(profileId, "volume_boost_db")
     private fun dnsProviderKeyFor(profileId: String) =
@@ -747,7 +815,9 @@ class CloudSyncRepository @Inject constructor(
      * Builds the full cloud snapshot JSON for all profiles.
      * This replaces the SettingsViewModel version and does NOT reference any UI state.
      */
-    suspend fun buildCloudSnapshotJson(): String {
+    suspend fun buildCloudSnapshotJson(): String = withContext(Dispatchers.IO) { buildCloudSnapshotJsonOffMain() }
+
+    private suspend fun buildCloudSnapshotJsonOffMain(): String {
         val prefs = context.settingsDataStore.data.first()
         val root = JSONObject()
         val profiles = profileRepository.getProfiles()
@@ -781,6 +851,10 @@ class CloudSyncRepository @Inject constructor(
                         iptvFavoritesOnHome = prefs[iptvFavoritesOnHomeKeyFor(profile.id)] ?: true,
                         showLoadingStats = prefs[showLoadingStatsKeyFor(profile.id)] ?: true,
                         showAddonStreamDetails = prefs[com.arflix.tv.util.addonStreamDetailsKey(profile.id)] ?: false,
+                        seekThumbnailsEnabled = prefs[seekThumbnailsKeyFor(profile.id)] ?: true,
+                        secondaryAudioLanguage = prefs[secondaryAudioLanguageKeyFor(profile.id)] ?: "Off",
+                        autoSourceFailover = prefs[autoSourceFailoverKeyFor(profile.id)] ?: true,
+                        externalPlayer = prefs[externalPlayerKeyFor(profile.id)] ?: false,
                         spoilerBlurEnabled = prefs[spoilerBlurKeyFor(profile.id)] ?: false,
                         volumeBoostDb = prefs[volumeBoostDbKeyFor(profile.id)]?.toIntOrNull()?.coerceIn(0, 15) ?: 0,
                         dnsProvider = prefs[dnsProviderKeyFor(profile.id)] ?: globalDnsProvider,
@@ -817,7 +891,16 @@ class CloudSyncRepository @Inject constructor(
                         streamIntegrationsMacroOrder = streamCloudState.macroCategoryOrder,
                         streamMacroEnabledMap = streamCloudState.macroEnabledMap,
                         streamProviderEnabledMap = streamCloudState.providerEnabledMap,
-                        kidsCatalogApprovals = prefs[KidsTrustedCatalogs.approvalsKey(profile.id)]?.sorted()
+                        kidsCatalogApprovals = prefs[KidsTrustedCatalogs.approvalsKey(profile.id)]?.sorted(),
+                        musicAddonsJson = prefs[com.arflix.tv.music.MusicCloudKeys.addons(profile.id)],
+                        musicCollectionsJson = prefs[com.arflix.tv.music.MusicCloudKeys.collections(profile.id)],
+                        musicTasteJson = prefs[com.arflix.tv.music.MusicCloudKeys.taste(profile.id)],
+                        sportsFollowsJson = prefs[SportsCloudKeys.follows(profile.id)],
+                        smoothScrolling = prefs[profileManager.profileBooleanKeyFor(profile.id, "smooth_scrolling")],
+                        comingUpOnHome = prefs[profileManager.profileBooleanKeyFor(profile.id, com.arflix.tv.ui.screens.home.COMING_UP_ON_HOME)],
+                        autoSkipIntro = prefs[profileManager.profileBooleanKeyFor(profile.id, "auto_skip_intro")],
+                        autoSkipOutro = prefs[profileManager.profileBooleanKeyFor(profile.id, "auto_skip_outro")],
+                        audioNormalization = prefs[profileManager.profileBooleanKeyFor(profile.id, "audio_normalization")],
                     )
                 )
             }
@@ -868,7 +951,7 @@ class CloudSyncRepository @Inject constructor(
 
         root.put("activeProfileId", profileRepository.getActiveProfileId() ?: JSONObject.NULL)
         root.put("profiles", JSONArray(gson.toJson(profiles)))
-        val existingAvatarImagesById = authRepository.loadAccountSyncPayload()
+        val existingAvatarImagesById = loadRemotePayloadForOperation()
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?.let { payload ->
@@ -1102,10 +1185,12 @@ class CloudSyncRepository @Inject constructor(
     // ══════════════════════════════════════════════════════════
 
     suspend fun pushToCloud(force: Boolean = false): Result<Unit> = cloudSyncMutex.withLock {
+        forgetOperationRemotePayload()
         pushToCloudLocked(force = force, allowRemoteRestoreBeforePush = !force)
     }
 
     suspend fun pushLocalSnapshotToCloud(): Result<Unit> = cloudSyncMutex.withLock {
+        forgetOperationRemotePayload()
         pushToCloudLocked(force = true, allowRemoteRestoreBeforePush = false)
     }
 
@@ -1155,7 +1240,7 @@ class CloudSyncRepository @Inject constructor(
             return Result.failure(it)
         }
 
-        val existingRemotePayload = authRepository.loadAccountSyncPayload()
+        val existingRemotePayload = loadRemotePayloadForOperation()
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
         if (
@@ -1238,6 +1323,8 @@ class CloudSyncRepository @Inject constructor(
         }
 
         val result = authRepository.saveAccountSyncPayload(effectivePayload)
+        // The server copy changed (or may have); a later read in this operation must download it.
+        forgetOperationRemotePayload()
         if (result.isSuccess) {
             clearLocalDirtyAfterSuccessfulPush(uploadedVersion)
             lastPushedPayloadHash = payloadHash
@@ -1451,7 +1538,12 @@ class CloudSyncRepository @Inject constructor(
      * Restores the full cloud state to local repositories.
      * Returns [RestoreResult] indicating what happened.
      */
-    suspend fun pullFromCloud(pushPendingLocalFirst: Boolean = true): RestoreResult = cloudSyncMutex.withLock {
+    // JSON-heavy (payload parse, snapshot build): callers launch from the main thread.
+    suspend fun pullFromCloud(pushPendingLocalFirst: Boolean = true): RestoreResult =
+        withContext(Dispatchers.IO) { pullFromCloudOffMain(pushPendingLocalFirst) }
+
+    private suspend fun pullFromCloudOffMain(pushPendingLocalFirst: Boolean): RestoreResult = cloudSyncMutex.withLock {
+        forgetOperationRemotePayload()
         val hasPendingLocalChanges = hasPendingLocalChanges()
         if (pushPendingLocalFirst && hasPendingLocalChanges) {
             AppLogger.breadcrumb(
@@ -1478,7 +1570,7 @@ class CloudSyncRepository @Inject constructor(
             )
         }
 
-        val payloadResult = authRepository.loadAccountSyncPayload()
+        val payloadResult = loadRemotePayloadForOperation()
         if (payloadResult.isFailure) {
             AppLogger.recordException(
                 throwable = payloadResult.exceptionOrNull() ?: IllegalStateException("Cloud pull failed"),
@@ -1781,6 +1873,10 @@ class CloudSyncRepository @Inject constructor(
                         prefs[iptvFavoritesOnHomeKeyFor(profileId)] = state.iptvFavoritesOnHome
                         state.showLoadingStats?.let { prefs[showLoadingStatsKeyFor(profileId)] = it }
                         state.showAddonStreamDetails?.let { prefs[com.arflix.tv.util.addonStreamDetailsKey(profileId)] = it }
+                        state.seekThumbnailsEnabled?.let { prefs[seekThumbnailsKeyFor(profileId)] = it }
+                        state.secondaryAudioLanguage?.let { prefs[secondaryAudioLanguageKeyFor(profileId)] = it.ifBlank { "Off" } }
+                        state.autoSourceFailover?.let { prefs[autoSourceFailoverKeyFor(profileId)] = it }
+                        state.externalPlayer?.let { prefs[externalPlayerKeyFor(profileId)] = it }
                         prefs[spoilerBlurKeyFor(profileId)] = state.spoilerBlurEnabled
                         prefs[volumeBoostDbKeyFor(profileId)] = state.volumeBoostDb.coerceIn(0, 15).toString()
                         prefs[dnsProviderKeyFor(profileId)] = state.dnsProvider.ifBlank { "system" }
@@ -1828,6 +1924,15 @@ class CloudSyncRepository @Inject constructor(
                                 providerEnabledMap = state.streamProviderEnabledMap
                             )
                         )
+                        state.musicAddonsJson?.let { prefs[com.arflix.tv.music.MusicCloudKeys.addons(profileId)] = it }
+                        state.musicCollectionsJson?.let { prefs[com.arflix.tv.music.MusicCloudKeys.collections(profileId)] = it }
+                        state.musicTasteJson?.let { prefs[com.arflix.tv.music.MusicCloudKeys.taste(profileId)] = it }
+                        state.sportsFollowsJson?.let { prefs[SportsCloudKeys.follows(profileId)] = it }
+                        state.smoothScrolling?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "smooth_scrolling")] = it }
+                        state.comingUpOnHome?.let { prefs[profileManager.profileBooleanKeyFor(profileId, com.arflix.tv.ui.screens.home.COMING_UP_ON_HOME)] = it }
+                        state.autoSkipIntro?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "auto_skip_intro")] = it }
+                        state.autoSkipOutro?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "auto_skip_outro")] = it }
+                        state.audioNormalization?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "audio_normalization")] = it }
                         state.kidsCatalogApprovals?.let { approvals ->
                             val approved = approvals.toSet()
                             val members = KidsTrustedCatalogs.membersKey(profileId)
@@ -2020,13 +2125,11 @@ class CloudSyncRepository @Inject constructor(
             if (cloudMetadataMap.isNotEmpty()) {
                 streamRepository.mergeAddonMetadataCache(cloudMetadataMap)
             }
+            // Parsed entry by entry and null-safe (see AddonPayloadParsing.kt): web-written
+            // entries can lack Android-only fields, and one bad entry used to drop them all.
             root.optJSONObject("addonsByProfile")?.toString()?.takeIf { it.isNotBlank() }?.let { json ->
-                val type = TypeToken.getParameterized(Map::class.java, String::class.java, TypeToken.getParameterized(List::class.java, Addon::class.java).type).type
-                val map: Map<String, List<Addon>> = gson.fromJson(json, type) ?: emptyMap()
-                val addonType = object : TypeToken<List<Addon>>() {}.type
-                val rootAddons: List<Addon> = root.optJSONArray("addons")?.let {
-                    gson.fromJson(it.toString(), addonType)
-                } ?: emptyList()
+                val map = parseAddonsByProfileJson(gson, json)
+                val rootAddons = parseAddonListJson(gson, root.optJSONArray("addons")?.toString()).orEmpty()
                 val sharedAddons = enrichAddonsFromCloudMetadata(
                     mergeAddonsForSharedRestore(map.values + listOf(rootAddons)),
                     cloudMetadataMap
@@ -2035,8 +2138,7 @@ class CloudSyncRepository @Inject constructor(
             }
             root.optJSONArray("addons")?.toString()?.takeIf { it.isNotBlank() }?.let { json ->
                 if (!root.has("addonsByProfile")) {
-                    val type = TypeToken.getParameterized(List::class.java, Addon::class.java).type
-                    val addons: List<Addon> = gson.fromJson(json, type) ?: emptyList()
+                    val addons = parseAddonListJson(gson, json).orEmpty()
                     streamRepository.applyAddonCloudState(
                         enrichAddonsFromCloudMetadata(addons, cloudMetadataMap),
                         cloudAddonsTs,

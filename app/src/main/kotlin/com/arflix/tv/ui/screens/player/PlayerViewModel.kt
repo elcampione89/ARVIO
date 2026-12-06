@@ -1,5 +1,7 @@
 package com.arflix.tv.ui.screens.player
 
+import com.arflix.tv.ui.screens.player.preview.SEEK_THUMBNAILS_AVAILABLE
+import com.arflix.tv.ui.screens.player.preview.SEEK_THUMBNAILS_PREF
 import android.content.Context
 import android.util.Log
 import androidx.annotation.StringRes
@@ -106,6 +108,11 @@ import com.arflix.tv.ui.screens.player.subtitles.SubtitleTranslationManager
 import com.arflix.tv.ui.screens.player.subtitles.SubtitleTranslationService
 import com.arflix.tv.ui.screens.player.subtitles.TRANSLATION_ERROR_CONTENT_BLOCKED
 import com.arflix.tv.ui.screens.player.subtitles.GeminiLiveTranslationService
+import com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualPlayerBridge
+import com.arflix.tv.ui.screens.player.subtitles.bilingual.BilingualSubtitleSettingsStore
+import com.arflix.tv.ui.screens.player.subtitles.bilingual.SmartBilingualRequest
+import com.arflix.tv.ui.screens.player.subtitles.bilingual.SmartBilingualSession
+import com.arflix.tv.ui.screens.player.subtitles.bilingual.SubtitleModeSnapshot
 import com.arflix.tv.ui.screens.player.subtitles.GeminiLiveState
 import com.arflix.tv.ui.screens.player.subtitles.AudioCaptureProcessor
 import com.arflix.tv.ui.screens.player.common.NextEpisodePromptGate
@@ -218,6 +225,13 @@ data class PlayerUiState(
     val expectedDurationMs: Long = 0,
     val isLoadingPlaybackMetadata: Boolean = false,
     val preferredAudioLanguage: String = "en",
+    // Second-choice audio language (ISO code), blank when off. Used only when the
+    // preferred language is not on the stream.
+    val secondaryAudioLanguage: String = "",
+    // Settings > Playback "Switch source automatically": off keeps a hand-picked source.
+    val autoSourceFailover: Boolean = true,
+    // Settings > Playback "External player": hand resolved streams to another video app.
+    val externalPlayer: Boolean = false,
     // The language a source's badge puts first: the chosen audio language, or null (the device
     // language) under "Auto"/"None", the same as the details screen's source list.
     val sourceBadgeLanguage: String? = null,
@@ -243,6 +257,8 @@ data class PlayerUiState(
     // "auto_play_next" DataStore setting so the player can respect the toggle
     // and so the post-episode overlay can show a Continue/Cancel prompt.
     val autoPlayNext: Boolean = true,
+    // Seek-bar thumbnail previews (profile setting "seek_thumbnails", synced to the cloud).
+    val seekThumbnailsEnabled: Boolean = SEEK_THUMBNAILS_AVAILABLE,
     // Volume boost in decibels. 0 = disabled, up to 15 dB. The player observes this
     // and attaches a LoudnessEnhancer to the ExoPlayer audio session. Issue #88.
     val volumeBoostDb: Int = 0,
@@ -276,6 +292,17 @@ data class PlayerUiState(
     val isFindingBestMatch: Boolean = false,
     /** Sync by hearing is working on the subtitle and has not confirmed its timing yet. */
     val isHearingSync: Boolean = false,
+    /** True while the smart bilingual layer owns the subtitle display. */
+    val smartBilingualActive: Boolean = false,
+    /** Explicit per-video intent for the smart bilingual mode (Live audio only suspends it). */
+    val smartBilingualRequest: com.arflix.tv.ui.screens.player.subtitles.bilingual.SmartBilingualRequest =
+        com.arflix.tv.ui.screens.player.subtitles.bilingual.SmartBilingualRequest(),
+    /** Bumped when the user asks for the smart bilingual mode from the subtitle menu. */
+    val smartBilingualRequestNonce: Int = 0,
+    /** Nonzero once the user picked a subtitle in this video; smart mode never overrides that pick. */
+    val subtitleUserPickNonce: Int = 0,
+    /** True while a manually picked remote subtitle is still being localized. */
+    val subtitleSelectionPending: Boolean = false,
     val matchToast: PlayerMessage? = null,
     // Persistent status shown on screen for the whole duration of a "Find best match" scan.
     // Null while no scan is running.
@@ -509,10 +536,17 @@ class PlayerViewModel @Inject constructor(
     // Per-file state: cleared on every new media/stream so it can't leak across sources.
     private val untranslatableSourceKeys = mutableSetOf<String>()
 
+    /** User-configured translation endpoints (Settings → Audio & Subtitles → Translation service). */
+    @Volatile private var customAiStore: com.arflix.tv.ui.screens.player.subtitles.ai.CustomAiConfigStore? = null
+    private val customAiProvider: () -> com.arflix.tv.ui.screens.player.subtitles.ai.CustomAiConfig? = {
+        customAiStore?.current
+    }
+
     /** Shared with [translationManager]; also used directly for AI subtitle line-matching. */
     private val translationService = SubtitleTranslationService(
         apiKeyProvider = { aiApiKey },
-        modelProvider = { aiModel }
+        modelProvider = { aiModel },
+        customConfigProvider = customAiProvider,
     )
 
     val translationManager: SubtitleTranslationManager = SubtitleTranslationManager(
@@ -546,7 +580,9 @@ class PlayerViewModel @Inject constructor(
                 val msg = when {
                     errorMessage == "API key missing" -> PlayerMessage.Res(R.string.player_ai_no_key)
                     errorMessage == "RATE_LIMITED"    -> PlayerMessage.Res(R.string.player_ai_rate_limited)
-                    errorMessage?.startsWith("HTTP 401") == true -> PlayerMessage.Res(R.string.player_ai_invalid_key)
+                    errorMessage?.startsWith("HTTP 401") == true ||
+                        (errorMessage == "HTTP 403" && customAiProvider()?.isActive == true) ->
+                        PlayerMessage.Res(R.string.player_ai_invalid_key)
                     else -> PlayerMessage.Res(
                         R.string.player_ai_translation_error,
                         listOf(errorMessage.orEmpty())
@@ -555,6 +591,242 @@ class PlayerViewModel @Inject constructor(
                 _uiState.value = _uiState.value.copy(aiErrorToast = msg)
             }
         }
+    }
+
+    // ── Bilingual subtitles: smart mode ─────────────────────────────────────
+    private val smartBilingualSession = SmartBilingualSession()
+    private val bilingualSettingsStoreOrNull by lazy {
+        runCatching { BilingualSubtitleSettingsStore.from(context) }.getOrNull()
+    }
+    private data class DeferredPreferredSubtitle(
+        val preference: String,
+        val fallbackLanguage: String?,
+    )
+    private var deferredPreferredSubtitle: DeferredPreferredSubtitle? = null
+    private var deferredAutoAiActivation: Boolean = false
+
+    private val aiKeyReady: Boolean
+        get() = runCatching { translationService.isConfigured() }.getOrElse { aiApiKey.isNotBlank() }
+
+    private fun clearDeferredBilingualPolicyRetry() {
+        deferredPreferredSubtitle = null
+        deferredAutoAiActivation = false
+    }
+
+    private fun isBilingualPolicyPending(): Boolean {
+        val state = _uiState.value
+        val store = bilingualSettingsStoreOrNull ?: return false
+        return !state.isLiveAudioTranslating &&
+            !state.smartBilingualActive &&
+            !state.smartBilingualRequest.suppressedForVideo &&
+            !store.isLoadedForCurrentProfile
+    }
+
+    /**
+     * Automatic AI (startup auto-select, scan fallback, smart re-plan) is allowed only when the
+     * feature can actually run and, if smart bilingual is active for this video, the *persisted*
+     * generation mode authorizes AI. Leaving smart bilingual off (even when the remembered
+     * generation mode is Merge) must never block regular AI auto-select.
+     */
+    private fun automaticAiActivationAllowed(): Boolean {
+        val state = _uiState.value
+        if (state.isLiveAudioTranslating || state.smartBilingualActive) return false
+        val store = bilingualSettingsStoreOrNull ?: return true
+        if (state.smartBilingualRequest.suppressedForVideo) return true
+        if (!store.isLoadedForCurrentProfile) return false
+        val smartEnabledForVideo = store.settings.value.smartEnabled ||
+            state.smartBilingualRequest.requestedForVideo
+        return !smartEnabledForVideo || store.settings.value.generationMode.allowsAi
+    }
+
+    fun isAiTranslationConfigured(): Boolean = aiKeyReady
+
+    /** Retry any automatic AI selection that was deferred while the bilingual profile policy loaded. */
+    fun onBilingualPolicyReady() {
+        val store = bilingualSettingsStoreOrNull
+        if (store != null && !store.isLoadedForCurrentProfile) return
+        val pendingPref = deferredPreferredSubtitle
+        val pendingAutoAi = deferredAutoAiActivation
+        clearDeferredBilingualPolicyRetry()
+        if (pendingPref != null) {
+            if (userLockedSubtitleKey == null &&
+                !hasManualSubtitleSelection &&
+                !_uiState.value.isLiveAudioTranslating &&
+                !_uiState.value.subtitleSelectionPending &&
+                !_uiState.value.smartBilingualActive
+            ) {
+                applyPreferredSubtitle(
+                    pendingPref.preference,
+                    _uiState.value.subtitles,
+                    pendingPref.fallbackLanguage,
+                )
+            }
+            return
+        }
+        if (pendingAutoAi &&
+            userLockedSubtitleKey == null &&
+            !_uiState.value.isAiTranslating &&
+            automaticAiActivationAllowed()
+        ) {
+            activateAiTranslation(isUserAction = false)
+        }
+    }
+
+    /** Player menu: (re)start the smart bilingual mode for this video. */
+    fun requestSmartBilingual() {
+        _uiState.value = _uiState.value.copy(
+            smartBilingualRequestNonce = _uiState.value.smartBilingualRequestNonce + 1,
+            smartBilingualRequest = _uiState.value.smartBilingualRequest.start(),
+        )
+    }
+
+    /** Called when playback moves to a different media URI, never restores the old video's track. */
+    fun resetSmartBilingualForStream() {
+        clearDeferredBilingualPolicyRetry()
+        leaveSmartBilingual(restorePrevious = false)
+        _uiState.value = _uiState.value.copy(smartBilingualRequest = SmartBilingualRequest())
+    }
+
+    /** An explicit Off clears the per-video request as well as the track overrides. */
+    fun stopSmartBilingualForVideo(restorePrevious: Boolean = true) {
+        _uiState.value = _uiState.value.copy(smartBilingualRequest = _uiState.value.smartBilingualRequest.stop())
+        BilingualPlayerBridge.primaryOverride.value = null
+        BilingualPlayerBridge.secondaryOverride.value = null
+        leaveSmartBilingual(restorePrevious)
+    }
+
+    /** Takes ownership once; subsequent re-plans keep the original regular-mode snapshot. */
+    private fun claimSubtitleForSmartMode(): Boolean {
+        val state = _uiState.value
+        val store = bilingualSettingsStoreOrNull ?: return false
+        if (state.isLiveAudioTranslating || state.isFindingBestMatch || state.subtitleSelectionPending ||
+            state.smartBilingualRequest.suppressedForVideo ||
+            !store.isLoadedForCurrentProfile
+        ) return false
+        clearDeferredBilingualPolicyRetry()
+        val firstClaim = !smartBilingualSession.isActive
+        translationManager.displayMode = store.settings.value.mode
+        smartBilingualSession.enter(
+            SubtitleModeSnapshot(
+                streamUrl = state.selectedStreamUrl,
+                selectedSubtitle = state.selectedSubtitle,
+                aiSourceSubtitle = aiSourceSubtitle,
+                aiTranslating = state.isAiTranslating,
+                managerEnabled = translationManager.isEnabled,
+                targetLanguage = translationManager.targetLanguage,
+                targetLanguageName = state.aiTargetLanguageName,
+                aiAvailable = state.isAiAvailable,
+                manualSelection = hasManualSubtitleSelection,
+                userPicked = userPickedSubtitle,
+            )
+        )
+        if (firstClaim) {
+            cancelFindBestMatch("smart bilingual")
+            subtitleSelectionJob?.cancel()
+            cancelSubtitleLocalization()
+        }
+        hasManualSubtitleSelection = true
+        // Not a menu pick, but it must not be displaced by a late preferred-language track.
+        userPickedSubtitle = true
+        return true
+    }
+
+    /**
+     * Path A: show [primary] with the second language from another embedded track (no AI).
+     * The caller sets [SubtitleTranslationManager.secondarySource].
+     */
+    fun activateSmartBilingualMerge(primary: Subtitle) {
+        if (!claimSubtitleForSmartMode()) return
+        translationManager.bilingualSource = SubtitleTranslationManager.BilingualSource.EMBEDDED_TRACK
+        translationManager.bilingualActive = true
+        translationManager.isEnabled = true
+        val changed = _uiState.value.selectedSubtitle?.id != primary.id
+        android.util.Log.i("Bilingual", "smart merge: primary=${primary.lang}/${primary.label}")
+        _uiState.value = _uiState.value.copy(
+            selectedSubtitle = primary,
+            isAiTranslating = false,
+            smartBilingualActive = true,
+            subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + if (changed) 1 else 0
+        )
+    }
+
+    /** Path B: AI-translate [primary] into [targetLanguageName] and show both lines. */
+    fun activateSmartBilingualAi(primary: Subtitle, targetLanguageName: String) {
+        val store = bilingualSettingsStoreOrNull ?: return
+        if (!aiKeyReady || !store.isLoadedForCurrentProfile ||
+            !store.settings.value.generationMode.allowsAi) return
+        if (!claimSubtitleForSmartMode()) return
+        aiSourceSubtitle = primary
+        translationManager.secondarySource = null
+        translationManager.bilingualSource = SubtitleTranslationManager.BilingualSource.AI_TRANSLATION
+        translationManager.targetLanguage = targetLanguageName
+        val wasActive = translationManager.isEnabled && translationManager.bilingualActive &&
+            _uiState.value.selectedSubtitle?.id == primary.id
+        translationManager.bilingualActive = true
+        translationManager.isEnabled = true
+        if (!wasActive) translationManager.reset()
+        aiErrorToastShown = false
+        val changed = _uiState.value.selectedSubtitle?.id != primary.id
+        android.util.Log.i("Bilingual", "smart AI: primary=${primary.lang}/${primary.label} target=$targetLanguageName")
+        _uiState.value = _uiState.value.copy(
+            selectedSubtitle = primary,
+            isAiTranslating = true,
+            isAiAvailable = true,
+            aiTargetLanguageName = targetLanguageName,
+            aiErrorToast = null,
+            smartBilingualActive = true,
+            subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + if (changed) 1 else 0
+        )
+    }
+
+    /** Smart mode, primary only (same language / nothing to pair with). */
+    fun activateSmartBilingualPrimaryOnly(primary: Subtitle) {
+        if (!claimSubtitleForSmartMode()) return
+        translationManager.secondarySource = null
+        translationManager.bilingualSource = SubtitleTranslationManager.BilingualSource.EMBEDDED_TRACK
+        translationManager.bilingualActive = true
+        translationManager.isEnabled = true
+        val changed = _uiState.value.selectedSubtitle?.id != primary.id
+        _uiState.value = _uiState.value.copy(
+            selectedSubtitle = primary,
+            isAiTranslating = false,
+            smartBilingualActive = true,
+            subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + if (changed) 1 else 0
+        )
+    }
+
+    /** Releases only smart-owned work. A regular AI mode that predated smart mode is restored. */
+    fun leaveSmartBilingual(restorePrevious: Boolean = true) {
+        if (!_uiState.value.smartBilingualActive && !smartBilingualSession.isActive) return
+        val state = _uiState.value
+        val previous = smartBilingualSession.leave(state.selectedStreamUrl, restorePrevious)
+        // Disable FIRST: switching an enabled merge manager back to AI must not issue requests.
+        translationManager.isEnabled = false
+        translationManager.bilingualActive = false
+        translationManager.secondarySource = null
+        translationManager.bilingualSource = SubtitleTranslationManager.BilingualSource.AI_TRANSLATION
+        translationManager.bilingualNotice.value = null
+        translationManager.reset()
+        val restoreAi = previous?.aiTranslating == true && previous.managerEnabled &&
+            aiKeyReady && !state.isLiveAudioTranslating
+        if (previous != null) {
+            hasManualSubtitleSelection = previous.manualSelection
+            userPickedSubtitle = previous.userPicked
+            aiSourceSubtitle = previous.aiSourceSubtitle
+            translationManager.targetLanguage = previous.targetLanguage
+        } else {
+            aiSourceSubtitle = null
+        }
+        _uiState.value = state.copy(
+            smartBilingualActive = false,
+            isAiTranslating = restoreAi,
+            selectedSubtitle = if (previous != null) previous.selectedSubtitle else state.selectedSubtitle,
+            isAiAvailable = previous?.aiAvailable ?: state.isAiAvailable,
+            aiTargetLanguageName = previous?.targetLanguageName ?: state.aiTargetLanguageName,
+            subtitleSelectionNonce = state.subtitleSelectionNonce +
+                if (previous != null && previous.selectedSubtitle != state.selectedSubtitle) 1 else 0,
+        )
+        translationManager.isEnabled = restoreAi
     }
 
     val geminiLiveService: GeminiLiveTranslationService = GeminiLiveTranslationService(
@@ -681,6 +953,7 @@ class PlayerViewModel @Inject constructor(
     private val subtitleMenuCandidates = linkedMapOf<String, Subtitle>()
     private fun frameRateMatchingModeKey() = profileManager.profileStringKey("frame_rate_matching_mode")
     private fun autoPlayNextKey() = profileManager.profileBooleanKey("auto_play_next")
+    private fun seekThumbnailsKey() = profileManager.profileBooleanKey(SEEK_THUMBNAILS_PREF)
     private fun showLoadingStatsKey() = profileManager.profileBooleanKey("show_loading_stats")
     private val gson = Gson()
     private val knownLanguageCodes = setOf(
@@ -824,6 +1097,7 @@ class PlayerViewModel @Inject constructor(
         hasManualSubtitleSelection = false
         userPickedSubtitle = false
         userLockedSubtitleKey = null
+        clearDeferredBilingualPolicyRetry()
         autoMatchAttempted = false
         aiSourceSubtitle = null
         val cachedItem = mediaRepository.getCachedItem(mediaType, mediaId)
@@ -896,12 +1170,7 @@ class PlayerViewModel @Inject constructor(
                 maximumSizeGb = prefs[profileManager.profileIntKey("auto_play_max_size_gb")] ?: 0
             )
             val subSize = prefs[profileManager.profileStringKey("subtitle_size")] ?: "Medium"
-            val subSizePct = prefs[profileManager.profileIntKey("subtitle_size_pct")] ?: when (subSize.lowercase()) {
-                "small" -> 80
-                "large" -> 120
-                "extra large" -> 140
-                else -> 100
-            }
+            val subSizePct = SubtitlePlacementPrefs.resolveSizePct(subSize, prefs[profileManager.profileIntKey("subtitle_size_pct")])
             val subColor = prefs[profileManager.profileStringKey("subtitle_color")] ?: "White"
             val subStyle = prefs[profileManager.profileStringKey("subtitle_style")] ?: "Bold"
             val subFont = SubtitleFontOption.fromPreference(
@@ -909,14 +1178,16 @@ class PlayerViewModel @Inject constructor(
             ).preferenceValue
             val subStylized = prefs[profileManager.profileBooleanKey("subtitle_stylized")] ?: true
             val subOffset = prefs[profileManager.profileStringKey("subtitle_offset")] ?: "Bottom"
-            val subVertPct = prefs[profileManager.profileIntKey("subtitle_vertical_pct")] ?: when (subOffset) {
-                "Bottom" -> 2; "Low" -> 8; "Medium" -> 15; "High" -> 25; else -> 2
-            }
+            val subVertPct = SubtitlePlacementPrefs.resolveVerticalPct(subOffset, prefs[profileManager.profileIntKey("subtitle_vertical_pct")])
             val filterSubLang = prefs[filterSubtitlesByLanguageKey()] ?: true
             val useForcedSubs = prefs[useForcedSubtitlesKey()] ?: false
             val removeHi = prefs[profileManager.profileBooleanKey("subtitle_remove_hearing_impaired")] ?: false
             translationManager.removeSubtitleHearingImpaired = removeHi
             val autoPlayNext = prefs[autoPlayNextKey()] ?: true
+            val seekThumbnailsEnabled = SEEK_THUMBNAILS_AVAILABLE && (prefs[seekThumbnailsKey()] ?: true)
+            val autoSourceFailover = prefs[profileManager.profileBooleanKey(AUTO_SOURCE_FAILOVER_PREF)] ?: true
+            val externalPlayer = prefs[profileManager.profileBooleanKey(EXTERNAL_PLAYER_PREF)] ?: false
+            val secondaryAudioLanguage = resolveSecondaryAudioLanguage(prefs[profileManager.profileStringKey(SECONDARY_AUDIO_LANGUAGE_PREF)])
             val showLoadingStats = prefs[showLoadingStatsKey()] ?: true
             val volumeBoostDb = prefs[profileManager.profileStringKey("volume_boost_db")]
                 ?.toIntOrNull()?.coerceIn(0, 15) ?: 0
@@ -931,6 +1202,9 @@ class PlayerViewModel @Inject constructor(
             setTargetSubtitleLang(normalizeLanguage(preferredSub))
 
             // Load AI subtitle settings
+            customAiStore = withContext(Dispatchers.IO) {
+                com.arflix.tv.ui.screens.player.subtitles.ai.CustomAiConfigStore.from(context)
+            }
             aiSubtitleEnabled = prefs[aiEnabledKey] ?: false
             aiSubtitleAutoSelect = prefs[aiAutoSelectKey] ?: false
             aiFindBestMatchFirst = prefs[aiFindBestMatchKey] ?: false
@@ -941,7 +1215,11 @@ class PlayerViewModel @Inject constructor(
                 SubtitleAiModel.valueOf(prefs[aiModelKey] ?: SubtitleAiModel.GROQ_LLAMA_70B.name)
             }.getOrDefault(SubtitleAiModel.GROQ_LLAMA_70B)
             aiRemoveHearingImpaired = prefs[aiRemoveHearingImpairedKey] ?: true
-            translationManager.updateService(apiKey = aiApiKey, model = aiModel)
+            translationManager.updateService(
+                apiKey = aiApiKey,
+                model = aiModel,
+                customConfigProvider = customAiProvider,
+            )
             translationManager.removeHearingImpaired = aiRemoveHearingImpaired
             translationManager.isEnabled = false
             untranslatableSourceKeys.clear()
@@ -987,6 +1265,10 @@ class PlayerViewModel @Inject constructor(
                 useForcedSubtitles = useForcedSubs,
                 subtitleRemoveHearingImpaired = removeHi,
                 autoPlayNext = autoPlayNext,
+                seekThumbnailsEnabled = seekThumbnailsEnabled,
+                autoSourceFailover = autoSourceFailover,
+                externalPlayer = externalPlayer,
+                secondaryAudioLanguage = secondaryAudioLanguage,
                 autoSkipIntro = autoSkipIntro,
                 autoSkipOutro = autoSkipOutro,
                 audioDelayMs = audioDelayMs,
@@ -1924,6 +2206,23 @@ class PlayerViewModel @Inject constructor(
     private fun isYouTubeVideo(): Boolean =
         mediaRepository.addonNativeCard(currentMediaType, currentMediaId)?.addonNativeAddonId == YouTubeCollection.ADDON_ID
 
+    /**
+     * A YouTube result picked from a movie's or episode's source list that is clearly not the
+     * title itself (a trailer, review or clip). It must not write progress, watched state or
+     * scrobbles onto that title.
+     */
+    /** A YouTube video picked from a title's sources (trailer, review, clip), not a YouTube title. */
+    private fun isYouTubeClipSelection(): Boolean =
+        _uiState.value.selectedStream?.addonId == YouTubeCollection.ADDON_ID && !isYouTubeVideo()
+
+    private fun isYouTubeClipOnTitle(durationMs: Long): Boolean {
+        if (_uiState.value.selectedStream?.addonId != YouTubeCollection.ADDON_ID) return false
+        if (isYouTubeVideo()) return false
+        if (durationMs <= 0L) return true
+        val expected = _uiState.value.expectedDurationMs
+        return if (expected > 0L) durationMs < expected / 2 else durationMs < 40 * 60_000L
+    }
+
     private suspend fun fetchMediaMetadata(mediaType: MediaType, mediaId: Int) {
         val season = currentSeason
         val episode = currentEpisode
@@ -2225,8 +2524,14 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    private fun applyPreferredSubtitle(preference: String, subtitles: List<Subtitle>, fallbackLanguage: String?) {
+    private fun applyPreferredSubtitle(preference: String, allSubtitles: List<Subtitle>, fallbackLanguage: String?) {
         if (userLockedSubtitleKey != null) return
+        // Live owns the screen, and a manually picked remote subtitle is still localizing: an
+        // automatic preferred-language pick must not steal either.
+        if (_uiState.value.isLiveAudioTranslating || _uiState.value.subtitleSelectionPending) return
+        // A YouTube clip played from a title's sources is not that title's release: never
+        // auto-pick the title's add-on subtitles for it, only the clip's own tracks.
+        val subtitles = if (isYouTubeClipSelection()) allSubtitles.filter { it.isEmbedded } else allSubtitles
         val normalizedPref = normalizeLanguage(preference)
         if (normalizedPref.isNotBlank() && !isSubtitleDisabledPreference(preference)) {
             setTargetSubtitleLang(normalizedPref)
@@ -2250,6 +2555,7 @@ class PlayerViewModel @Inject constructor(
                     (normalizeLanguage(it.lang) == normalizedPref || normalizeLanguage(it.label) == normalizedPref)
             }
             if (embeddedPref != null && _uiState.value.selectedSubtitle?.id != embeddedPref.id) {
+                clearDeferredBilingualPolicyRetry()
                 cancelFindBestMatch("preferred-language embedded track appeared")
                 // Forced mode must reconsider this automatic pick when the audio changes.
                 // Actual menu selections still set the manual-selection guard themselves.
@@ -2269,6 +2575,7 @@ class PlayerViewModel @Inject constructor(
 
         if (hasManualSubtitleSelection) return
         if (isSubtitleDisabledPreference(preference)) {
+            clearDeferredBilingualPolicyRetry()
             _uiState.value = _uiState.value.copy(selectedSubtitle = null)
             return
         }
@@ -2278,6 +2585,7 @@ class PlayerViewModel @Inject constructor(
             ?.takeIf { it.isNotBlank() && it != normalizedPref }
 
         if (forcedActive) {
+            clearDeferredBilingualPolicyRetry()
             selectForcedSubtitle(subtitles, normalizedPref, normalizedFallback)
             return
         }
@@ -2339,7 +2647,8 @@ class PlayerViewModel @Inject constructor(
 
         // When AI is active, only an embedded built-in subtitle suppresses AI.
         // External addon subtitles (WIZDOM, KTUVIT, etc.) do not count — AI takes priority over them.
-        val aiModeActive = aiSubtitleEnabled && aiSubtitleAutoSelect && normalizedPref.isNotBlank()
+        val wantsAutoAi = aiSubtitleEnabled && aiSubtitleAutoSelect && normalizedPref.isNotBlank()
+        val aiModeActive = wantsAutoAi && automaticAiActivationAllowed()
         // AI enabled regardless of auto-select — used to expose the AI option in the picker
         val aiEnabledForLanguage = aiSubtitleEnabled && normalizedPref.isNotBlank()
         val embeddedOnly = subtitles.filter { it.isEmbedded }
@@ -2352,6 +2661,7 @@ class PlayerViewModel @Inject constructor(
         val embeddedMatch = embeddedPrefMatch ?: embeddedFallbackMatch
 
         if (embeddedMatch != null) {
+            clearDeferredBilingualPolicyRetry()
             val current = _uiState.value.selectedSubtitle
             val isFallback = embeddedPrefMatch == null
             // Never auto-select a fallback-language embedded track — it would immediately block
@@ -2363,6 +2673,7 @@ class PlayerViewModel @Inject constructor(
                 _uiState.value = _uiState.value.copy(selectedSubtitle = embeddedMatch, isAiTranslating = false, isAiAvailable = false, aiTargetLanguageName = "")
             }
         } else if (aiModeActive) {
+            clearDeferredBilingualPolicyRetry()
             // No embedded preferred-language subtitle → activate AI (addon subs are ignored)
             val source = findAiSourceSubtitle(subtitles)
             val targetLangName = languageCodeToName(normalizedPref)
@@ -2396,7 +2707,21 @@ class PlayerViewModel @Inject constructor(
                     }
                 }
             }
+        } else if (wantsAutoAi && isBilingualPolicyPending()) {
+            // Defer automatic AI until the profile's bilingual policy finishes loading so a
+            // persisted Smart + Merge profile cannot make an early billable request, while
+            // onBilingualPolicyReady() immediately retries once loaded.
+            deferredPreferredSubtitle = DeferredPreferredSubtitle(preference, fallbackLanguage)
+            val source = findAiSourceSubtitle(subtitles)
+            if (source != null) {
+                aiSourceSubtitle = source
+                val targetLangName = languageCodeToName(normalizedPref)
+                translationManager.targetLanguage = targetLangName
+                _uiState.value = _uiState.value.copy(isAiAvailable = true, aiTargetLanguageName = targetLangName)
+            }
+            return
         } else {
+            clearDeferredBilingualPolicyRetry()
             // AI enabled but auto-select off — expose AI option in picker without activating it
             if (aiEnabledForLanguage) {
                 val source = findAiSourceSubtitle(subtitles)
@@ -2811,6 +3136,13 @@ class PlayerViewModel @Inject constructor(
         ?.trim()
         ?.takeUnless { it.isBlank() || it.startsWith("Auto", ignoreCase = true) || it.equals("None", ignoreCase = true) }
         ?.let(::normalizeLanguageCode)
+
+    private fun resolveSecondaryAudioLanguage(setting: String?): String {
+        val value = setting?.trim().orEmpty()
+        if (value.isBlank() || value.equals("Off", ignoreCase = true) || value.equals("None", ignoreCase = true) ||
+            value.startsWith("Auto", ignoreCase = true)) return ""
+        return normalizeLanguage(value).takeIf { it in knownLanguageCodes }.orEmpty()
+    }
 
     private suspend fun resolvePreferredAudioLanguage(): String {
         val setting = runCatching {
@@ -3303,6 +3635,7 @@ class PlayerViewModel @Inject constructor(
             hasManualSubtitleSelection = false
             userPickedSubtitle = false
             userLockedSubtitleKey = null
+            clearDeferredBilingualPolicyRetry()
             autoMatchAttempted = false
             aiSourceSubtitle = null
             untranslatableSourceKeys.clear()
@@ -3613,6 +3946,8 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun selectSubtitle(subtitle: Subtitle, isUserAction: Boolean = true) {
+        // Live owns the screen and pending remote picks must not be disrupted by automatic commits.
+        if (!isUserAction && (_uiState.value.isLiveAudioTranslating || _uiState.value.subtitleSelectionPending)) return
         val locked = userLockedSubtitleKey
         if (!isUserAction && locked != null &&
             (SubtitleSelectionPolicy.key(subtitle) != locked || subtitleLocalizeJob?.isActive == true)
@@ -3620,7 +3955,14 @@ class PlayerViewModel @Inject constructor(
             Log.i("SubMatch", "automatic pick \"${subtitle.label}\" ignored: the user owns this selection")
             return
         }
-        if (isUserAction) userLockedSubtitleKey = SubtitleSelectionPolicy.key(subtitle)
+        if (isUserAction) {
+            clearDeferredBilingualPolicyRetry()
+            smartBilingualSession.onUserPickedSubtitle(subtitle)
+            userLockedSubtitleKey = SubtitleSelectionPolicy.key(subtitle)
+            _uiState.value = _uiState.value.copy(
+                subtitleUserPickNonce = _uiState.value.subtitleUserPickNonce + 1
+            )
+        }
         hasManualSubtitleSelection = true
         userPickedSubtitle = isUserAction || locked != null
         if (isUserAction) {
@@ -3667,24 +4009,31 @@ class PlayerViewModel @Inject constructor(
         // would still land, re-enabling subtitles that were turned off or applying the previous
         // episode's pick. Every path that abandons the selection bumps this.
         val generation = ++subtitleLocalizeGeneration
+        _uiState.value = _uiState.value.copy(subtitleSelectionPending = true)
         subtitleLocalizeJob = viewModelScope.launch {
-            // Bounded: a slow addon must not hold the pick hostage — falling back to the remote
-            // URL is exactly today's behaviour, so the worst case is unchanged. The bound is real
-            // because SubtitleSyncMatcher.loadRaw is cancellation-aware (enqueue + Call.cancel).
-            val localized = withTimeoutOrNull(SUBTITLE_LOCALIZE_TIMEOUT_MS) {
-                SubtitleSyncMatcher.loadRaw(subtitle.url, subtitle.lang)
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { raw -> localizeSubtitle(subtitle, raw) }
-                    ?.takeIf { it.url.startsWith("file:") }
+            try {
+                // Bounded: a slow addon must not hold the pick hostage — falling back to the remote
+                // URL is exactly today's behaviour, so the worst case is unchanged. The bound is real
+                // because SubtitleSyncMatcher.loadRaw is cancellation-aware (enqueue + Call.cancel).
+                val localized = withTimeoutOrNull(SUBTITLE_LOCALIZE_TIMEOUT_MS) {
+                    SubtitleSyncMatcher.loadRaw(subtitle.url, subtitle.lang)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { raw -> localizeSubtitle(subtitle, raw) }
+                        ?.takeIf { it.url.startsWith("file:") }
+                }
+                if (generation != subtitleLocalizeGeneration) {
+                    Log.i("SubMatch", "stale subtitle localization dropped: ${subtitle.label}")
+                    return@launch
+                }
+                if (localized == null) {
+                    Log.w("SubMatch", "manual pick not localized (serving remote): ${subtitle.label}")
+                }
+                applySelectedSubtitle(localized ?: subtitle)
+            } finally {
+                if (generation == subtitleLocalizeGeneration && _uiState.value.subtitleSelectionPending) {
+                    _uiState.value = _uiState.value.copy(subtitleSelectionPending = false)
+                }
             }
-            if (generation != subtitleLocalizeGeneration) {
-                Log.i("SubMatch", "stale subtitle localization dropped: ${subtitle.label}")
-                return@launch
-            }
-            if (localized == null) {
-                Log.w("SubMatch", "manual pick not localized (serving remote): ${subtitle.label}")
-            }
-            applySelectedSubtitle(localized ?: subtitle)
         }
     }
 
@@ -3697,6 +4046,9 @@ class PlayerViewModel @Inject constructor(
         subtitleLocalizeGeneration++
         subtitleLocalizeJob?.cancel()
         subtitleLocalizeJob = null
+        if (_uiState.value.subtitleSelectionPending) {
+            _uiState.value = _uiState.value.copy(subtitleSelectionPending = false)
+        }
     }
 
     /** True for external subtitles still pointing at a remote URL of unknown character encoding. */
@@ -3717,10 +4069,14 @@ class PlayerViewModel @Inject constructor(
     /** Commits [served] as the playing subtitle (a local copy of the user's pick, or the pick). */
     private fun applySelectedSubtitle(served: Subtitle) {
         translationManager.isEnabled = false
+        translationManager.bilingualActive = false
+        if (userLockedSubtitleKey != null) smartBilingualSession.onUserPickedSubtitle(served)
         // Keep isAiAvailable/aiTargetLanguageName so the AI entry stays in the menu for re-selection
         _uiState.value = _uiState.value.copy(
             selectedSubtitle = served,
             isAiTranslating = false,
+            smartBilingualActive = false,
+            subtitleSelectionPending = false,
             subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + 1
         )
     }
@@ -3757,6 +4113,7 @@ class PlayerViewModel @Inject constructor(
             context.settingsDataStore.edit { prefs ->
                 prefs[autoPlayNextKey()] = enabled
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3766,6 +4123,7 @@ class PlayerViewModel @Inject constructor(
             context.settingsDataStore.edit { prefs ->
                 prefs[profileManager.profileBooleanKey("auto_skip_intro")] = enabled
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3775,6 +4133,7 @@ class PlayerViewModel @Inject constructor(
             context.settingsDataStore.edit { prefs ->
                 prefs[profileManager.profileBooleanKey("auto_skip_outro")] = enabled
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3793,6 +4152,7 @@ class PlayerViewModel @Inject constructor(
             context.settingsDataStore.edit { prefs ->
                 prefs[profileManager.profileBooleanKey("audio_normalization")] = enabled
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3809,6 +4169,7 @@ class PlayerViewModel @Inject constructor(
                 prefs[profileManager.profileStringKey("subtitle_size")] = size
                 prefs[profileManager.profileIntKey("subtitle_size_pct")] = mappedPct
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3826,6 +4187,7 @@ class PlayerViewModel @Inject constructor(
                 prefs[profileManager.profileIntKey("subtitle_size_pct")] = clamped
                 prefs[profileManager.profileStringKey("subtitle_size")] = name
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -3844,6 +4206,7 @@ class PlayerViewModel @Inject constructor(
                 prefs[profileManager.profileIntKey("subtitle_vertical_pct")] = clamped
                 prefs[profileManager.profileStringKey("subtitle_offset")] = name
             }
+            runCatching { cloudSyncRepository.markLocalStateDirtyNow() }
         }
     }
 
@@ -4032,13 +4395,13 @@ class PlayerViewModel @Inject constructor(
 
     /**
      * Scan-failure fallback: activate AI translation when the feature can run (master toggle on,
-     * key present, source available). Deliberately NOT gated on auto-select — that setting only
+     * translation service configured, source available). Deliberately NOT gated on auto-select — that setting only
      * governs unprompted activation at playback start; a failed scan explicitly asked for the
      * best available subtitle, and AI timing (from the built-in track) beats an unverified addon
      * pick. Returns true when AI took over.
      */
     private fun tryAiFallbackAfterScan(): Boolean {
-        if (userLockedSubtitleKey != null || !aiSubtitleEnabled || aiApiKey.isBlank()) return false
+        if (userLockedSubtitleKey != null || !aiSubtitleEnabled || !translationService.isConfigured()) return false
         if (findAiSourceSubtitle(_uiState.value.subtitles) == null) return false
         activateAiTranslation(isUserAction = false)
         showMatchToast(PlayerMessage.Res(R.string.player_match_none_using_ai))
@@ -4071,15 +4434,27 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    /** Explicit AI replaces the user's pick; automatic AI must never replace a locked pick. */
+    /** Explicit AI replaces the user's pick (and turns off Live Audio); automatic AI must never replace a locked pick or Live Audio. */
     fun activateAiTranslation(isUserAction: Boolean = true) {
-        if (!aiSubtitleEnabled || (!isUserAction && userLockedSubtitleKey != null)) return
+        if (!aiSubtitleEnabled) return
+        if (!isUserAction && (_uiState.value.isLiveAudioTranslating || userLockedSubtitleKey != null)) return
+        // Automatic activations must never spend in Smart + Merge mode, nor before the profile's
+        // persisted bilingual policy has loaded.
+        if (!isUserAction && !automaticAiActivationAllowed()) {
+            if (isBilingualPolicyPending()) deferredAutoAiActivation = true
+            return
+        }
         // Cached sources obey the same rules as fresh ones: embedded text only, not the target
         // language, and never a source already observed to contain no text at runtime.
         val source = findAiSourceSubtitle(_uiState.value.subtitles)
             ?: findAiSourceSubtitle(listOfNotNull(aiSourceSubtitle)) ?: return
         if (isUserAction) {
+            clearDeferredBilingualPolicyRetry()
+            // Explicit regular AI replaces smart bilingual and Live Audio; the per-video smart
+            // request must not reclaim the screen later just because the global switch is on.
+            stopSmartBilingualForVideo(restorePrevious = false)
             userLockedSubtitleKey = null
+            subtitleBeforeLiveAudio = null
             cancelFindBestMatch("user chose AI translation")
             subtitleSelectionJob?.cancel()
         }
@@ -4094,9 +4469,12 @@ class PlayerViewModel @Inject constructor(
         val targetLangName = _uiState.value.aiTargetLanguageName
             .ifBlank { if (targetSubtitleLangCode.isNotBlank()) languageCodeToName(targetSubtitleLangCode) else "" }
         if (targetLangName.isNotBlank()) translationManager.targetLanguage = targetLangName
+        translationManager.bilingualActive = false
+        translationManager.bilingualSource = SubtitleTranslationManager.BilingualSource.AI_TRANSLATION
         translationManager.isEnabled = true
         translationManager.reset()
         aiErrorToastShown = false
+        val changed = _uiState.value.selectedSubtitle?.id != source.id
         android.util.Log.i(
             "SubMatch",
             "AI translation activated: source=${source.lang}/${source.label} target=$targetLangName"
@@ -4106,7 +4484,8 @@ class PlayerViewModel @Inject constructor(
             isAiTranslating = true,
             isAiAvailable = true,
             aiTargetLanguageName = targetLangName,
-            aiErrorToast = null
+            aiErrorToast = null,
+            subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + if (changed) 1 else 0
         )
     }
 
@@ -4123,21 +4502,28 @@ class PlayerViewModel @Inject constructor(
             )
             subtitleBeforeLiveAudio = null
         } else {
+            clearDeferredBilingualPolicyRetry()
             // Clear current subtitle so ExoPlayer stops rendering it while live AI is active.
             // Must mark this as a manual selection — otherwise a subtitle-fetch job that
             // resolves after this point (scheduleSubtitleSelection) would silently re-select
             // a subtitle on top of the live AI overlay, since it only checks this flag.
             hasManualSubtitleSelection = true
+            // Live suspends smart bilingual synchronously without suppressing the per-video request;
+            // remember the pre-smart track so turning Live off restores regular mode.
+            val preSmart = smartBilingualSession.snapshotSelected
+            leaveSmartBilingual(restorePrevious = false)
             subtitleSelectionJob?.cancel()
             cancelSubtitleLocalization()
             translationManager.isEnabled = false
-            subtitleBeforeLiveAudio = _uiState.value.selectedSubtitle
+            translationManager.bilingualActive = false
+            subtitleBeforeLiveAudio = preSmart ?: _uiState.value.selectedSubtitle
             targetSubtitleLangCode.takeIf { it.isNotBlank() }?.let { geminiLiveService.targetLanguageCode = it }
             geminiLiveService.connect()
             _uiState.value = _uiState.value.copy(
                 isLiveAudioTranslating = true,
                 selectedSubtitle = null,
                 isAiTranslating = false,
+                smartBilingualActive = false,
                 subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + 1
             )
         }
@@ -4329,7 +4715,7 @@ class PlayerViewModel @Inject constructor(
                 // mean a long blank screen, so wait a short bounded time only: long enough for
                 // tracks to appear on a normal start, short enough that a source without an
                 // embedded English track falls back to the optimistic pick quickly.
-                val aiPossible = aiSubtitleEnabled && aiApiKey.isNotBlank()
+                val aiPossible = aiSubtitleEnabled && translationService.isConfigured()
                 val aiInterimSource = if (!aiPossible) null else {
                     // The scan begins BEFORE the player has opened the file — preload mode gates
                     // prepare on the addon-subtitle fetch, and that same fetch triggers the scan.
@@ -5488,7 +5874,7 @@ class PlayerViewModel @Inject constructor(
              */
             val aiVerdicts = HashMap<String, AiVerdict>()
             while (aiChecks < MATCH_AI_MAX_VERIFICATIONS && referenceCues.isNotEmpty() &&
-                aiSubtitleEnabled && aiApiKey.isNotBlank()
+                aiSubtitleEnabled && translationService.canMatchSubtitleLines()
             ) {
                 aiChecks++
                 val aiTarget = results?.let { list ->
@@ -5773,7 +6159,7 @@ class PlayerViewModel @Inject constructor(
             // not be accepted just because the loop ran out of budget. Timing alone put three
             // rejected subtitles at 0.81-0.82 in one scan, so "highest remaining score" is not a
             // safe default — silence from the verifier means unverified, not approved.
-            val aiIsArbiter = referenceCues.isNotEmpty() && aiSubtitleEnabled && aiApiKey.isNotBlank()
+            val aiIsArbiter = referenceCues.isNotEmpty() && aiSubtitleEnabled && translationService.canMatchSubtitleLines()
             // "Cleared" = the model looked at it and did not reject it. That is enough to SELECT it:
             // a failed or inconclusive check leaves a timing-only fallback, which is fine. Whether it
             // counts as VERIFIED, and may be remembered, is a separate question — see the cache write.
@@ -6032,7 +6418,7 @@ class PlayerViewModel @Inject constructor(
         candidateCues: List<SubtitleSyncMatcher.TimedCue>,
         label: String
     ): AiLineSync? {
-        if (!aiSubtitleEnabled || aiApiKey.isBlank()) return null
+        if (!aiSubtitleEnabled || !translationService.canMatchSubtitleLines()) return null
         // Dialogue only: music/SFX cues ("♪", "[DOOR SLAMS]") are SDH-only and have no counterpart
         // in a translated file, so they can only produce false pairs.
         val refs = referenceCues
@@ -6446,7 +6832,8 @@ class PlayerViewModel @Inject constructor(
         // only replace it once the model's own measurement confirms the audio's timing. Without
         // that measurement there is nothing to confirm it against: AI stays, and the audio does
         // not run at all.
-        val aiPossible = aiSubtitleEnabled && aiApiKey.isNotBlank() && findAiSourceSubtitle(_uiState.value.subtitles) != null
+        val aiPossible = aiSubtitleEnabled && translationService.isConfigured() &&
+            findAiSourceSubtitle(_uiState.value.subtitles) != null
         if (aiPossible && anchor == null) {
             Log.i("SubMatch", "audio sync: skipped — AI translation can run and the model measured nothing to check the audio against")
             return false
@@ -6473,7 +6860,10 @@ class PlayerViewModel @Inject constructor(
             if (generation != audioSyncGeneration || !hearingAvailable || userPickedSubtitle) return@launch
             audioSyncTarget = original
             audioSyncRaw = raw
-            val aiCanTakeOver = { aiSubtitleEnabled && aiApiKey.isNotBlank() && findAiSourceSubtitle(_uiState.value.subtitles) != null }
+            val aiCanTakeOver = {
+                aiSubtitleEnabled && translationService.isConfigured() &&
+                    findAiSourceSubtitle(_uiState.value.subtitles) != null
+            }
             // Where AI can run it holds the screen while the audio works (its timing comes from the
             // built-in track, so it is right from the first line), and the subtitle replaces it
             // only once the audio has confirmed its timing. Otherwise the subtitle is shown now and
@@ -7484,10 +7874,10 @@ class PlayerViewModel @Inject constructor(
     private fun localizeSubtitle(sub: Subtitle, raw: String): Subtitle {
         return runCatching {
             val dir = java.io.File(context.cacheDir, "matched_subs").apply { mkdirs() }
-            // Keep the directory bounded; files are ~100KB and keyed stably per subtitle.
+            // Keep the directory bounded; files are ~100KB and keyed by subtitle and by its text.
             dir.listFiles()?.sortedBy { it.lastModified() }?.dropLast(39)?.forEach { it.delete() }
             val ext = if (raw.trimStart().startsWith("WEBVTT")) "vtt" else "srt"
-            val file = java.io.File(dir, "${"${sub.provider}|${sub.id}".hashCode().toUInt()}.$ext")
+            val file = java.io.File(dir, localSubtitleFileName(sub.provider, sub.id, raw, ext))
             file.writeText(raw)
             sub.copy(url = file.toURI().toString())
         }.getOrDefault(sub)
@@ -7569,6 +7959,11 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun disableSubtitles() {
+        clearDeferredBilingualPolicyRetry()
+        // Turning subtitles Off is an explicit user action: it also ends smart bilingual for this
+        // video and records the request as suppressed, so a later re-plan cannot take the screen
+        // back and a pre-smart standalone AI is not restored over the user's Off.
+        stopSmartBilingualForVideo(restorePrevious = false)
         hasManualSubtitleSelection = true
         // Turning subtitles Off is an explicit user action — stop any running "Find best match"/
         // hearing scan (it also disconnects the Gemini Live audio stream). Without this, the scan
@@ -7579,12 +7974,15 @@ class PlayerViewModel @Inject constructor(
         subtitleSelectionJob?.cancel()
         cancelSubtitleLocalization()
         translationManager.isEnabled = false
+        translationManager.bilingualActive = false
         aiSourceSubtitle = null
         _uiState.value = _uiState.value.copy(
             selectedSubtitle = null,
             isAiTranslating = false,
             isAiAvailable = false,
             aiTargetLanguageName = "",
+            subtitleUserPickNonce = _uiState.value.subtitleUserPickNonce + 1,
+            subtitleSelectionPending = false,
             subtitleSelectionNonce = _uiState.value.subtitleSelectionNonce + 1
         )
     }
@@ -8108,7 +8506,7 @@ class PlayerViewModel @Inject constructor(
                 isLiveStream = currentIsLiveStreamPlayback,
                 addons = currentInstalledAddons,
                 isAddonNative = mediaRepository.isAddonNative(currentMediaId)
-            )
+            ) || isYouTubeClipOnTitle(duration)
 
             // Scrobble start/pause/updates with debounce
             if (!isLiveStreamOrSports && closing) {
@@ -8657,9 +9055,13 @@ class PlayerViewModel @Inject constructor(
                 }
 
             val existingVod = _uiState.value.streams.filter(::isSupplementalStream)
+            // The "Direct" stand-in is only for a player opened with a bare URL: next to a known
+            // selected source it showed up as a second "current" entry ("Direct / Direct / Direct").
             val activeStreamList = listOfNotNull(
                 _uiState.value.selectedStream,
-                if (playbackUrl.isNotBlank()) StreamSource(source = "Direct", addonName = "Direct", quality = "Direct", size = "", url = playbackUrl) else null
+                if (playbackUrl.isNotBlank() && _uiState.value.selectedStream == null) {
+                    StreamSource(source = "Direct", addonName = "Direct", quality = "Direct", size = "", url = playbackUrl)
+                } else null
             )
             val mergedStreams = (allStreams + existingVod + activeStreamList)
                 .distinctBy { providerScopedStreamIdentity(it) to playbackRequestIdentity(it) }
@@ -9013,4 +9415,34 @@ private object PlayerViewModelRegexes {
     // A cue that is ONLY music notation or a bracketed sound effect — SDH decoration with no
     // counterpart in a translated file, so it can only produce false pairs when line-matching.
     val SDH_ONLY = Regex("""^[\s♪♫]*(\[[^]]*]|\([^)]*\)|[-–—\s])*[\s♪♫]*$""")
+}
+
+
+/**
+ * A YouTube result (trailer, review, clip) played from a movie's or show's source list carries
+ * the video's own title as its source label; the player chrome shows that instead of the
+ * title's logo, episode name and plot. YouTube collection videos (label "YouTube") are unchanged.
+ */
+internal fun PlayerUiState.asYouTubeClipChrome(): PlayerUiState {
+    val stream = selectedStream ?: return this
+    if (stream.addonId != YouTubeCollection.ADDON_ID) return this
+    val clipTitle = stream.source.trim()
+    if (clipTitle.isBlank() || clipTitle == YouTubeCollection.ADDON_NAME) return this
+    return copy(title = clipTitle, logoUrl = null, overview = null, episodeTitle = null, releaseYear = null)
+}
+
+/**
+ * What the player screen shows while a YouTube clip from a title's sources plays: the clip's
+ * own title, and only the clip's own subtitle tracks. The title's add-on subtitles (fetched with
+ * its sources, before the clip was picked) belong to the film, not to the clip.
+ */
+internal fun PlayerUiState.asYouTubeClipView(): PlayerUiState {
+    val stream = selectedStream ?: return this
+    if (stream.addonId != YouTubeCollection.ADDON_ID) return this
+    val chrome = asYouTubeClipChrome()
+    if (subtitles.none { !it.isEmbedded } && selectedSubtitle?.isEmbedded != false) return chrome
+    return chrome.copy(
+        subtitles = subtitles.filter { it.isEmbedded },
+        selectedSubtitle = selectedSubtitle?.takeIf { it.isEmbedded }
+    )
 }

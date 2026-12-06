@@ -60,6 +60,9 @@ sealed class AuthState {
     data class Error(val message: String) : AuthState()
 }
 
+/** How often the panel build reports a new account-sync revision (see getAccountSyncRevision). */
+private const val PANEL_SYNC_REVISION_MS = 15 * 60 * 1000L
+
 @Singleton
 class AuthRepository @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -513,6 +516,17 @@ class AuthRepository @Inject constructor(
 
     fun getAutoPlayNextFromProfile(): Boolean? = null
     suspend fun saveAutoPlayNextToProfile(autoPlayNext: Boolean): Result<Unit> = Result.success(Unit)
+
+    /**
+     * Upstream 2.5 pulls the account document only when this revision changes (or every 6 hours).
+     * The panel's sync API has no change cursor, so the panel build reports a revision that moves
+     * every 15 minutes: a signed-in line keeps pulling other devices' changes as often as in 2.4.
+     */
+    suspend fun getAccountSyncRevision(): Result<String?> = runCatching {
+        val token = context.authDataStore.data.first()[PrefsKeys.ACCESS_TOKEN]
+        if (token.isNullOrBlank()) null
+        else (System.currentTimeMillis() / PANEL_SYNC_REVISION_MS).toString()
+    }
 
     suspend fun loadAccountSyncPayload(): Result<String?> {
         return try {

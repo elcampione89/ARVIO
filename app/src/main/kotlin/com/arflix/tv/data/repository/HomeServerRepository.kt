@@ -143,6 +143,18 @@ enum class HomeServerLibrarySort(
     RELEASE_DATE_OLDEST("originallyAvailableAt:asc", "PremiereDate", ascending = true)
 }
 
+/**
+ * Order of a home-server row on Home. Whole libraries (Plex, Emby, Jellyfin, Silo) show their
+ * newest additions first, the same default as the Library screen, so a big library's rail is not
+ * an endless A-Z list. Server collections (box sets) keep title order.
+ */
+internal fun homeServerHomeRowSort(sourceRef: String?): HomeServerLibrarySort {
+    val collectionId = HomeServerRepository.parseCatalogSourceRef(sourceRef)?.second
+        ?: return HomeServerLibrarySort.RECENTLY_ADDED
+    return if (collectionId.startsWith("collection:")) HomeServerLibrarySort.TITLE
+    else HomeServerLibrarySort.RECENTLY_ADDED
+}
+
 internal fun homeServerCatalogMediaType(
     collectionType: String,
     explicitMediaType: MediaType? = null
@@ -2083,6 +2095,16 @@ class HomeServerRepository @Inject constructor(
         episode: Int
     ): List<HomeServerItem> {
         if (connection.serverKind == HomeServerKind.PLEX) {
+            fun List<HomeServerItem>.matching() =
+                filter { it.parentIndexNumber == season && it.indexNumber == episode }.distinctBy { it.id }
+            // Read only the wanted season. allLeaves returns every episode of the show in one
+            // response, which for a daily soap with thousands of episodes timed out or ran out of
+            // memory, so its episodes never showed as available on the server.
+            val seasonEpisodes = runCatching { findPlexSeasonEpisodes(connection, seriesId, season) }
+                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+                .getOrNull()
+                ?.matching()
+            if (!seasonEpisodes.isNullOrEmpty()) return seasonEpisodes
             val leaves = getJson(
                 buildUrl(
                     connection.serverUrl,
@@ -2091,9 +2113,7 @@ class HomeServerRepository @Inject constructor(
                 ),
                 connection
             ).metadataItems(connection.serverKind)
-            return leaves
-                .filter { it.parentIndexNumber == season && it.indexNumber == episode }
-                .distinctBy { it.id }
+            return leaves.matching()
         }
 
         val byShowEndpoint = getJson(
@@ -2124,6 +2144,25 @@ class HomeServerRepository @Inject constructor(
                 )
             .filter { it.parentIndexNumber == season && it.indexNumber == episode }
             .distinctBy { it.id }
+    }
+
+    /** The episodes of one season of a Plex show, or null when the show has no such season. */
+    private fun findPlexSeasonEpisodes(
+        connection: HomeServerConnection,
+        seriesId: String,
+        season: Int
+    ): List<HomeServerItem>? {
+        val seasons = getJson(
+            buildUrl(connection.serverUrl, "/library/metadata/$seriesId/children", mapOf("includeGuids" to "1")),
+            connection
+        ).metadataItems(connection.serverKind)
+        // A show set to hide seasons lists its episodes here directly.
+        if (seasons.any { it.type.equals("episode", ignoreCase = true) }) return seasons
+        val seasonId = seasons.firstOrNull { it.indexNumber == season }?.id ?: return null
+        return getJson(
+            buildUrl(connection.serverUrl, "/library/metadata/$seasonId/children", mapOf("includeGuids" to "1")),
+            connection
+        ).metadataItems(connection.serverKind)
     }
 
     private fun findEpisodeBySearch(
@@ -2371,8 +2410,11 @@ class HomeServerRepository @Inject constructor(
                             "UserId" to connection.userId,
                             "StartTimeTicks" to "0",
                             "IsPlayback" to "true",
-                            "AutoOpenLiveStream" to "true",
-                            "MaxStreamingBitrate" to "2147483647"
+                            "AutoOpenLiveStream" to "true"
+                            // No MaxStreamingBitrate: ARVIO has no client bitrate ceiling. Sending a huge
+                            // one still counts as a ceiling to Silo, which cannot show that a source of
+                            // unknown bitrate fits under it and so transcodes that title instead of
+                            // playing it directly. The server still applies the account's own limits.
                         )
                     ),
                     JsonObject(),
