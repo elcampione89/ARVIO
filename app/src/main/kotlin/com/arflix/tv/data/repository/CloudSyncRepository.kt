@@ -450,6 +450,9 @@ class CloudSyncRepository @Inject constructor(
         val musicTasteJson: String? = null,
         /** Followed sports teams and leagues (JSON). Null from older clients keeps the local list. */
         val sportsFollowsJson: String? = null,
+        /** The News tab's followed providers, topics and own RSS feeds (JSON, NewsSourcePreferences). Null keeps local.
+         *  Synced so a panel can set them for every line. */
+        val newsSourcesJson: String? = null,
         // Appearance/player toggles that used to stay on one device. Null (older clients, or never
         // set here) keeps the local value.
         val smoothScrolling: Boolean? = null,
@@ -896,6 +899,7 @@ class CloudSyncRepository @Inject constructor(
                         musicCollectionsJson = prefs[com.arflix.tv.music.MusicCloudKeys.collections(profile.id)],
                         musicTasteJson = prefs[com.arflix.tv.music.MusicCloudKeys.taste(profile.id)],
                         sportsFollowsJson = prefs[SportsCloudKeys.follows(profile.id)],
+                        newsSourcesJson = prefs[com.arflix.tv.data.news.NewsSourcePreferences.key(profile.id)],
                         smoothScrolling = prefs[profileManager.profileBooleanKeyFor(profile.id, "smooth_scrolling")],
                         comingUpOnHome = prefs[profileManager.profileBooleanKeyFor(profile.id, com.arflix.tv.ui.screens.home.COMING_UP_ON_HOME)],
                         autoSkipIntro = prefs[profileManager.profileBooleanKeyFor(profile.id, "auto_skip_intro")],
@@ -1928,6 +1932,7 @@ class CloudSyncRepository @Inject constructor(
                         state.musicCollectionsJson?.let { prefs[com.arflix.tv.music.MusicCloudKeys.collections(profileId)] = it }
                         state.musicTasteJson?.let { prefs[com.arflix.tv.music.MusicCloudKeys.taste(profileId)] = it }
                         state.sportsFollowsJson?.let { prefs[SportsCloudKeys.follows(profileId)] = it }
+                        state.newsSourcesJson?.let { prefs[com.arflix.tv.data.news.NewsSourcePreferences.key(profileId)] = it }
                         state.smoothScrolling?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "smooth_scrolling")] = it }
                         state.comingUpOnHome?.let { prefs[profileManager.profileBooleanKeyFor(profileId, com.arflix.tv.ui.screens.home.COMING_UP_ON_HOME)] = it }
                         state.autoSkipIntro?.let { prefs[profileManager.profileBooleanKeyFor(profileId, "auto_skip_intro")] = it }
