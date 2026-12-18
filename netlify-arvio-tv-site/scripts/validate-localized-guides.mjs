@@ -63,8 +63,10 @@ for (const file of pages) {
 
 const sitemap = fs.readFileSync(path.join(siteRoot, "sitemap.xml"), "utf8");
 const sitemapUrls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/gu)].map((match) => match[1]);
-// 11 pages × (English + pt + es + extra languages) + /premium/ /media-kit/ /sponsors/ + standalone guides + Premium per language.
-const expectedSitemapCount = 11 * (3 + extraLocales.length) + 3 + standaloneGuideRoutes.length + localizedPremium.length;
+// 11 pages × (English + pt + es + full languages) + 2 pages (home, guides) per lite language
+// + /premium/ /media-kit/ /sponsors/ + standalone guides + Premium per language.
+const liteLocales = extraLocales.filter((data) => !data.locale.pageData);
+const expectedSitemapCount = 11 * (3 + extraLocales.length - liteLocales.length) + 2 * liteLocales.length + 3 + standaloneGuideRoutes.length + localizedPremium.length;
 if (sitemapUrls.length !== expectedSitemapCount) errors.push(`sitemap: expected ${expectedSitemapCount} URLs, got ${sitemapUrls.length}`);
 if (new Set(sitemapUrls).size !== sitemapUrls.length) errors.push("sitemap: duplicate URLs");
 for (const { route } of standaloneGuideRoutes) {
@@ -96,19 +98,22 @@ const englishCss = englishHome.match(/<style>([\s\S]*?)<\/style>/u)?.[1].replace
 const stylesheetLinks = (html) => [...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/gu)].map((match) => match[1]);
 const englishStylesheets = stylesheetLinks(englishHome);
 
-for (const [directory, language] of [["pt-br", "pt-BR"], ["es", "es"]]) {
+// pt-BR, es and every language in scripts/homepage-locales/ are full copies of the English homepage.
+const homepageLocales = fs.readdirSync(path.join(siteRoot, "scripts/homepage-locales")).filter((name) => name.endsWith(".json"))
+  .map((name) => JSON.parse(fs.readFileSync(path.join(siteRoot, "scripts/homepage-locales", name), "utf8")).meta);
+for (const [directory, language] of [["pt-br", "pt-BR"], ["es", "es"], ...homepageLocales.map((meta) => [meta.directory, meta.lang])]) {
   const file = path.join(siteRoot, directory, "index.html");
   const html = fs.readFileSync(file, "utf8");
   const body = html.match(/<body>[\s\S]*<\/body>/u)?.[0] ?? "";
   const bodyTags = [...body.matchAll(/<([a-z][a-z0-9-]*)\b/giu)].map((match) => match[1]).join(",");
   const css = html.match(/<style>([\s\S]*?)<\/style>/u)?.[1].replaceAll("/assets/", "assets/");
 
-  if (!html.includes(`<html lang="${language}">`)) errors.push(`/${directory}/: incorrect document language`);
+  if (!html.includes(`<html lang="${language}"`)) errors.push(`/${directory}/: incorrect document language`);
   if (html.includes('href="/guides/guide.css"')) errors.push(`/${directory}/: simplified guide template was generated instead of the main site`);
   if (bodyTags !== englishBodyTags) errors.push(`/${directory}/: homepage structure differs from the English production homepage`);
   if (css !== englishCss) errors.push(`/${directory}/: homepage styles differ from the English production homepage`);
   if (JSON.stringify(stylesheetLinks(html)) !== JSON.stringify(englishStylesheets)) errors.push(`/${directory}/: homepage stylesheet links differ from English`);
-  try {
+  if (directory === "pt-br" || directory === "es") try {
     const labels = JSON.parse(html.match(/<script type="application\/json" id="home-copy">([\s\S]*?)<\/script>/u)?.[1] ?? "{}");
     for (const key of ["See it in action", "Stop preview", "Enable motion ↗", "Your channels.\nA guide that feels right."]) {
       if (!labels[key] || labels[key] === key) errors.push(`/${directory}/: missing translated interactive label (${key})`);

@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.arflix.tv.BuildConfig
 import com.arflix.tv.R
 import com.arflix.tv.data.model.IptvChannel
 import com.arflix.tv.data.repository.IptvRepository
@@ -107,6 +108,9 @@ class LiveRecordingService : Service() {
         }
         LiveRecordingScheduler.schedule(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (!BuildConfig.RECORDING_FOREGROUND_SERVICE) {
+            runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
+        }
         stopSelf()
     }
 
@@ -211,6 +215,10 @@ class LiveRecordingService : Service() {
 
     private suspend fun playableUrl(channel: IptvChannel): String {
         val raw = channel.streamUrl.trim()
+        if (com.arflix.tv.data.repository.AddonLiveChannels.isAddonChannelId(channel.id)) {
+            return iptvRepository.resolveAddonChannelStream(channel)?.url
+                ?: throw IllegalStateException("The add-on returned no playable stream")
+        }
         if (!channel.id.startsWith("stalker:") || StalkerPortalSupport.canPlayDirectLiveStream(channel, raw, isCatchup = false)) return raw
         val resolved = iptvRepository.resolveStalkerStreamUrl(channel.id, raw)?.trim().orEmpty()
         if (resolved.isNotBlank()) return resolved
@@ -222,6 +230,11 @@ class LiveRecordingService : Service() {
     private fun startInForeground() {
         ensureChannel(this)
         val notification = buildNotification()
+        if (!BuildConfig.RECORDING_FOREGROUND_SERVICE) {
+            // Play build: no data-sync foreground service; recording runs while the app is open.
+            runCatching { NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, notification) }
+            return
+        }
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
@@ -283,7 +296,13 @@ class LiveRecordingService : Service() {
 
         /** Must run while the app is in the foreground (or from a notification tap) on Android 12+. */
         fun start(context: Context): Boolean = try {
-            ContextCompat.startForegroundService(context, Intent(context, LiveRecordingService::class.java))
+            val intent = Intent(context, LiveRecordingService::class.java)
+            if (BuildConfig.RECORDING_FOREGROUND_SERVICE) {
+                ContextCompat.startForegroundService(context, intent)
+            } else {
+                // Throws IllegalStateException when the app is in the background.
+                context.startService(intent)
+            }
             true
         } catch (e: Exception) {
             // ForegroundServiceStartNotAllowedException: the app is in the background.

@@ -12,6 +12,7 @@ import com.arflix.tv.data.model.IptvProgram
 import com.arflix.tv.data.model.IptvSnapshot
 import com.arflix.tv.data.model.PlaylistGroupKey
 import com.arflix.tv.data.repository.CloudSyncRepository
+import com.arflix.tv.data.repository.AddonLiveChannels
 import com.arflix.tv.data.repository.IptvConfig
 import com.arflix.tv.ui.screens.tv.live.LiveTvGuideSources
 import com.arflix.tv.ui.screens.tv.live.runEpgLookupWithTimeout
@@ -59,6 +60,7 @@ private object TvViewModelRegexes {
 internal const val FAVORITES_GROUP_NAME = "My Favorites"
 /** How long a create_link address stays reusable before it is fetched again. */
 private const val StalkerStreamCacheTtlMs = 60_000L
+private const val StartupAddonPrefetchLimit = 6
 private const val EpgLoadingStateLimit = 800
 private const val EpgAttemptedStateLimit = 2_400
 // Lists above this use the paged start-up (saved categories + first channels, rest on demand).
@@ -105,6 +107,7 @@ data class TvUiState(
     val epgVodActionsEnabled: Boolean = true,
 ) {
     val isConfigured: Boolean get() =
+        config.addonSources.isNotEmpty() ||
         config.m3uUrl.isNotBlank() ||
             config.stalkerPortals.any { it.enabled && it.portalUrl.isNotBlank() } ||
             config.playlists.any { it.enabled && it.m3uUrl.isNotBlank() }
@@ -174,6 +177,8 @@ class TvViewModel @Inject constructor(
             ),
             color = prefs[profileManager.profileStringKey("subtitle_color")] ?: "White",
             style = prefs[profileManager.profileStringKey("subtitle_style")] ?: "Bold",
+            outlineColor = prefs[profileManager.profileStringKey("subtitle_outline_color")]
+                ?: com.arflix.tv.ui.screens.player.SubtitleEdgeStyle.DEFAULT_OUTLINE_COLOR,
             font = com.arflix.tv.ui.screens.player.SubtitleFontOption.fromPreference(
                 prefs[profileManager.profileStringKey("subtitle_font")],
             ).preferenceValue,
@@ -276,6 +281,7 @@ class TvViewModel @Inject constructor(
     private var periodicEpgJob: Job? = null
     private var iptvCloudSyncJob: Job? = null
     private var lastObservedConfigSignature: String? = null
+    private var lastObservedAddonSourceIds: List<String>? = null
     @Volatile private var initialCacheLoadComplete: Boolean = false
     private var lastAutomaticEpgReloadAt: Long = 0L
     private var visibleEpgRefreshJob: Job? = null
@@ -395,8 +401,17 @@ class TvViewModel @Inject constructor(
                 startFullEpgWarmup()
                 startCompleteEpgBackfill()
                 warmXtreamVodCache()
-                val needsChannelReload = config.m3uUrl.isNotBlank() && cached.channels.isEmpty()
+                // Add-on channels need no playlist: an empty cache with an add-on source loads too.
+                val needsChannelReload = cached.channels.isEmpty() && (config.m3uUrl.isNotBlank() ||
+                    iptvRepository.observeAddonLiveSources().first().isNotEmpty())
                 val epgAgeMs = iptvRepository.cachedEpgAgeMs()
+                // An add-on added or removed while Live TV was closed: the saved list lacks
+                // (or still has) its channels. A normal load swaps them in without blocking.
+                val addonSourcesChanged = !needsChannelReload && cached.channels.isNotEmpty() &&
+                    runCatching { iptvRepository.addonSourcesDifferFromCache(cached.channels) }.getOrElse {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        false
+                    }
                 if (needsChannelReload) {
                     // Only situation that still requires a blocking refresh:
                     // there are literally no channels to show, so show progress.
@@ -411,6 +426,7 @@ class TvViewModel @Inject constructor(
                     } else {
                         System.err.println("[EPG] Startup: using warm cached EPG (age=${epgAgeMs / 1000}s)")
                     }
+                    if (addonSourcesChanged) refresh(force = false, showLoading = false, forceEpg = false)
                 }
                 } else {
                     // Nothing saved yet (first run, or a new line): download with progress shown.
@@ -457,7 +473,13 @@ class TvViewModel @Inject constructor(
     private fun observeConfigAndFavorites() {
         viewModelScope.launch {
             combine(
-                combine(iptvRepository.observeConfig(), iptvRepository.observeFavoriteGroups(), iptvRepository.observeFavoriteChannels()) { a, b, c -> Triple(a, b, c) },
+                combine(
+                    iptvRepository.observeConfig().combine(iptvRepository.observeAddonLiveSources()) { config, addons ->
+                        config.copy(addonSources = addons)
+                    },
+                    iptvRepository.observeFavoriteGroups(),
+                    iptvRepository.observeFavoriteChannels(),
+                ) { a, b, c -> Triple(a, b, c) },
                 combine(
                     iptvRepository.observeHiddenGroups(),
                     iptvRepository.observeGroupOrder(),
@@ -475,6 +497,10 @@ class TvViewModel @Inject constructor(
                 val configChanged = lastObservedConfigSignature != null &&
                     lastObservedConfigSignature != newConfigSignature
                 lastObservedConfigSignature = newConfigSignature
+                // An add-on added or removed: a normal load swaps its channels in or out.
+                val addonSourceIds = config.addonSources.map { it.id }
+                val addonSourcesChanged = lastObservedAddonSourceIds != null && lastObservedAddonSourceIds != addonSourceIds
+                lastObservedAddonSourceIds = addonSourceIds
                 val snapshot = _uiState.value.snapshot.copy(
                     favoriteGroups = favoriteGroups,
                     favoriteChannels = favoriteChannels,
@@ -493,7 +519,7 @@ class TvViewModel @Inject constructor(
                 maybeWarmStartupGuide()
                 startFullEpgWarmup()
 
-                val hasAnyIptvConfig = config.m3uUrl.isNotBlank() ||
+                val hasAnyIptvConfig = config.addonSources.isNotEmpty() || config.m3uUrl.isNotBlank() ||
                     config.stalkerPortals.any { it.enabled && it.portalUrl.isNotBlank() } ||
                     config.playlists.any { it.enabled && it.m3uUrl.isNotBlank() }
 
@@ -508,7 +534,8 @@ class TvViewModel @Inject constructor(
                     cachedEnrichedChannels = null
                     cachedChannelsSignature = null
                     refresh(force = true, showLoading = false, forceEpg = false)
-                } else if (hasAnyIptvConfig && snapshot.channels.isEmpty() && initialCacheLoadComplete && refreshJob?.isActive != true) {
+                } else if (hasAnyIptvConfig && (snapshot.channels.isEmpty() || addonSourcesChanged) &&
+                    initialCacheLoadComplete && refreshJob?.isActive != true) {
                     refresh(force = false, showLoading = false)
                 }
             }
@@ -2197,14 +2224,55 @@ class TvViewModel @Inject constructor(
         tvSessionSaveJob = viewModelScope.launch(Dispatchers.IO) {
             kotlinx.coroutines.delay(if (markOpened || channelChanged) 0L else 220L)
             iptvRepository.saveTvSessionState(next)
+            // The session is not urgent for other devices, and a push serialises the whole
+            // account snapshot (seconds of CPU and GC on a TV). Mark the state dirty now, so
+            // the next sync (this one, periodic or on resume) carries it, and push once the
+            // user has stopped zapping. Group and focus changes alone wait for that next sync.
+            cloudSyncRepository.markLocalStateDirty()
             if (markOpened || channelChanged) {
-                scheduleIptvCloudSync()
+                scheduleIptvCloudSync(delayMs = TV_SESSION_CLOUD_SYNC_DELAY_MS)
             }
         }
     }
 
     internal fun rememberPlaybackHls(rawUrl: String, headers: Map<String, String>, playbackUrl: String) {
         iptvPlaybackUrlResolver.rememberHls(rawUrl, headers, playbackUrl)
+    }
+
+    /**
+     * Add-on channels ask their add-on for a stream at tune time, which takes seconds. Ask
+     * ahead for the channels the user is likely to tune next. [warmFirst] channels (the one
+     * in focus) also get their format probe done, so the tune skips that round trip too.
+     */
+    internal fun prefetchAddonStreams(channels: List<IptvChannel>, warmFirst: Int = 1) {
+        val addonChannels = channels.filter { AddonLiveChannels.isAddonChannelId(it.id) }
+        if (addonChannels.isEmpty()) {
+            iptvRepository.prefetchAddonChannelStreams(emptyList())
+            return
+        }
+        val warmIds = addonChannels.take(warmFirst).mapTo(HashSet()) { it.id }
+        iptvRepository.prefetchAddonChannelStreams(addonChannels) { channel, stream ->
+            if (channel.id in warmIds) {
+                iptvPlaybackUrlResolver.resolve(rawUrl = stream.url, headers = channel.requestHeaders)
+            }
+        }
+    }
+
+    /** Prefetches the last, recent and favourite add-on channels once channels are known. */
+    internal fun prefetchStartupAddonStreams() {
+        val state = _uiState.value
+        val session = state.tvSession
+        val ids = (listOfNotNull(session.lastChannelId) + session.recentChannelIds + state.snapshot.favoriteChannels)
+            .filter { AddonLiveChannels.isAddonChannelId(it) }
+            .distinct()
+            .take(StartupAddonPrefetchLimit)
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val channels = ids.mapNotNull { id ->
+                _uiState.value.channelLookup[id] ?: runCatching { lookupChannelById(_uiState.value, id) }.getOrNull()
+            }
+            prefetchAddonStreams(channels, warmFirst = 1)
+        }
     }
 
     internal suspend fun resolvePlayableStreamUrl(
@@ -2219,8 +2287,14 @@ class TvViewModel @Inject constructor(
         } else {
             channel.streamUrl
         }
-        // On the backup server when the source's main URL failed.
-        val rawUrl = iptvRepository.applySourceFailover(channel, sourceUrl)
+        // On the backup server when the source's main URL failed. An add-on channel is asked
+        // for its stream now; a retry moves on to the add-on's next stream.
+        val rawUrl = if (program == null && AddonLiveChannels.isAddonChannelId(channel.id)) {
+            iptvRepository.resolveAddonChannelStream(channel, nextSource = forceRefresh)?.url
+                ?: throw IllegalStateException(context.getString(R.string.live_diag_no_playable_stream))
+        } else {
+            iptvRepository.applySourceFailover(channel, sourceUrl)
+        }
         val resolvedUrl = resolveStalkerStreamIfNeeded(
             rawUrl = rawUrl,
             channel = channel,
@@ -2421,10 +2495,10 @@ class TvViewModel @Inject constructor(
         }
     }
 
-    private fun scheduleIptvCloudSync() {
+    private fun scheduleIptvCloudSync(delayMs: Long = 350L) {
         iptvCloudSyncJob?.cancel()
         iptvCloudSyncJob = viewModelScope.launch(Dispatchers.IO) {
-            kotlinx.coroutines.delay(350L)
+            kotlinx.coroutines.delay(delayMs)
             val firstAttempt = runCatching { cloudSyncRepository.pushToCloud(force = true) }.getOrNull()
             if (firstAttempt?.isFailure != false) {
                 kotlinx.coroutines.delay(1_200L)
@@ -2433,6 +2507,8 @@ class TvViewModel @Inject constructor(
         }
     }
 }
+
+private const val TV_SESSION_CLOUD_SYNC_DELAY_MS = 60_000L
 
 private fun buildStartupWarmGroups(state: TvUiState): List<String> {
     if (state.channelsByGroup.isEmpty()) return emptyList()

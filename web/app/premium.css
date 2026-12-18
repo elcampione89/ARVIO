@@ -252,6 +252,10 @@
 .premium-offer-artwork::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, #11141600 35%, #111416 100%); }
 .premium-offer-lead { margin: 0 0 16px; color: #aab0b6; font-size: 14px; line-height: 1.6; }
 .premium-offer-video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 1px solid #2e3337; border-radius: 10px; background: #000; object-fit: cover; }
+.premium-offer-features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 18px; padding: 0; list-style: none; }
+.premium-offer-features li { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 9px 11px; border: 1px solid #2a3034; border-radius: 10px; background: #171b1e; color: #e6e9eb; font-size: 13px; font-weight: 600; line-height: 1.3; }
+.premium-offer-features li svg { flex: none; color: var(--accent, #00d588); }
+.premium-offer-features li.wide { grid-column: 1 / -1; font-weight: 500; color: #c3c9ce; }
 .premium-offer-plans { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .premium-offer-plans.single { grid-template-columns: minmax(0, 1fr); }
 .premium-offer-plan { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 16px; border: 1px solid #33383c; border-radius: 12px; background: #15191b; }
@@ -277,7 +281,8 @@
 @media (max-width: 560px) {
   .premium-offer { padding: 20px 16px; }
   .premium-offer-artwork { height: 140px; margin: -20px -16px 14px; }
-  .premium-offer-plans { grid-template-columns: minmax(0, 1fr); } }
+  .premium-offer-plans { grid-template-columns: minmax(0, 1fr); }
+  .premium-offer-features { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* Member notices: grace banner, first-days checklist, what's new. */
 .member-grace { border-color: #6b5a2c; background: #221d10f2; color: #f3e6c2; }
@@ -307,3 +312,21 @@
 }
 .paywall-primary:disabled { opacity: .6; cursor: wait; }
 .membership-inline-hint .membership-currency-note { margin-top: 0; color: #8f8f8f; }
+
+/* Guest browsing: the offer's account step and the sign-in link. */
+.premium-offer-guest .premium-offer-steps { margin: 4px 0 12px; }
+.premium-offer-signin { display: block; width: 100%; min-height: 44px; margin: 12px 0 0; padding: 10px; border: 0; border-radius: 10px; background: transparent; color: #9adebf; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.premium-offer-signin:focus-visible { background: #17201c; text-decoration: underline; }
+@media (hover: hover) and (pointer: fine) { .premium-offer-signin:hover { background: #17201c; text-decoration: underline; } }
+.guest-signin { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 0 16px; border: 0; border-radius: 999px; background: #f4f5f6; color: #0b0d0e; font: inherit; font-size: 14px; font-weight: 650; cursor: pointer; white-space: nowrap; }
+.guest-signin:focus-visible { background: #fff; outline: 2px solid var(--accent, #00d588); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) { .guest-signin:hover { background: #fff; } }
+.guest-brand { display: flex; align-items: center; gap: 10px; }
+.guest-brand .guest-wordmark { height: 20px; width: auto; }
+.guest-banner { position: fixed; z-index: 40; left: 0; right: 0; bottom: max(20px, env(safe-area-inset-bottom)); display: flex; align-items: center; gap: 14px; width: max-content; max-width: calc(100vw - 32px); margin-inline: auto; padding-block: 8px; padding-inline: 18px 8px; border: 1px solid #2b3a33; border-radius: 999px; background: #101614f2; color: #d4eade; font-size: 14px; box-shadow: 0 12px 40px #000a; backdrop-filter: blur(12px); }
+@media (max-width: 680px) { .guest-banner { bottom: calc(76px + env(safe-area-inset-bottom)); font-size: 13px; gap: 10px; padding-inline: 14px 6px; } }
+.guest-banner p { display: flex; align-items: center; gap: 8px; margin: 0; }
+.guest-banner p svg { flex: none; color: var(--accent, #00d588); }
+.guest-banner-signin { display: inline-flex; align-items: center; gap: 6px; min-height: 38px; padding: 0 14px; border: 1px solid #87bb9f; border-radius: 999px; background: transparent; color: #e7f4ec; font: inherit; font-size: 13px; font-weight: 650; cursor: pointer; white-space: nowrap; }
+.guest-banner-signin:focus-visible { background: #203b2e; }
+@media (hover: hover) and (pointer: fine) { .guest-banner-signin:hover { background: #203b2e; } }

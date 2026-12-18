@@ -138,6 +138,12 @@ fun FullscreenHud(
     onReplayClick: (() -> Unit)? = null,
     onGoLiveClick: (() -> Unit)? = null,
     onSeekToPosition: ((Long) -> Unit)? = null,
+    /** Catch-up: Left/Right on the seek bar move a preview position (direction, key repeat) instead of seeking. */
+    onScrub: ((Int, Boolean) -> Unit)? = null,
+    /** OK on the seek bar while scrubbing plays the previewed position now; false when nothing was pending. */
+    onScrubCommit: (() -> Boolean)? = null,
+    /** The position being scrubbed to, shown on the bar until it is played. */
+    scrubPreviewMs: Long? = null,
     onOpenQuickZap: (() -> Unit)? = null,
     onVisibilityChanged: ((Boolean) -> Unit)? = null,
     hideSignal: Int = 0,
@@ -150,6 +156,8 @@ fun FullscreenHud(
     sleepActive: Boolean = false,
     /** Bumped when a list opened from the controls (subtitles, audio) closes: focus returns to its button. */
     refocusSignal: Int = 0,
+    /** Live timeshift (disk buffer) of the playing channel, when it runs: adds rewind, forward and Back to live. */
+    timeshift: LiveTimeshift? = null,
     modifier: Modifier = Modifier,
 ) {
     var visible by remember { mutableStateOf(true) }
@@ -170,11 +178,12 @@ fun FullscreenHud(
         }
     }
 
-    LaunchedEffect(pokeSignal, scrubbing, showControls) {
+    val previewing = scrubPreviewMs != null
+    LaunchedEffect(pokeSignal, scrubbing, previewing, showControls) {
         visible = true
         onVisibilityChanged?.invoke(true)
         lastPoke = System.currentTimeMillis()
-        if (scrubbing) return@LaunchedEffect
+        if (scrubbing || previewing) return@LaunchedEffect
         // The info bar alone goes after 5 s; with the controls up the remote user gets longer.
         val hideAfter = if (showControls && !touchControls) HudControlsTimeoutMs else HudInfoTimeoutMs
         delay(hideAfter)
@@ -371,10 +380,18 @@ fun FullscreenHud(
             // Elapsed time passed on current show
             var frozenElapsedMs by remember(channel?.id, now?.startUtcMillis) { mutableStateOf<Long?>(null) }
 
+            // Read with the clock, so the delay behind live counts up once a second while paused.
+            val timeshiftBehindMs = remember(clockMillis, pokeSignal, isPlaying) {
+                if (isCatchupMode) null else timeshift?.behindLiveMs()
+            }
+            val behindLive = (timeshiftBehindMs ?: 0L) > LiveTimeshift.LIVE_THRESHOLD_MS
+            val canSeek = seekable || timeshiftBehindMs != null
+            val canForward = forwardEnabled || behindLive
+
             val currentElapsedShowMs = if (isCatchupMode) {
                 playbackPositionMs
             } else if (now != null && now.startUtcMillis > 0L) {
-                (clockMillis - now.startUtcMillis).coerceAtLeast(0L)
+                (clockMillis - now.startUtcMillis - (timeshiftBehindMs ?: 0L)).coerceAtLeast(0L)
             } else {
                 playbackPositionMs
             }
@@ -390,7 +407,9 @@ fun FullscreenHud(
                 }
             }
 
-            val elapsedShowMs = if (isBuffering) {
+            val elapsedShowMs = if (scrubPreviewMs != null) {
+                scrubPreviewMs
+            } else if (isBuffering) {
                 frozenElapsedMs ?: currentElapsedShowMs
             } else {
                 currentElapsedShowMs
@@ -452,7 +471,17 @@ fun FullscreenHud(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 // Paused is no longer live, so the badge goes with it.
-                                if (!isCatchupMode && localIsPlaying) PlayerLiveBadge(stringResource(R.string.live_badge_live))
+                                if (!isCatchupMode && localIsPlaying && !behindLive) PlayerLiveBadge(stringResource(R.string.live_badge_live))
+                                if (behindLive) {
+                                    Text(
+                                        text = stringResource(R.string.live_timeshift_behind, formatPlaybackDuration(timeshiftBehindMs ?: 0L)),
+                                        style = LiveType.TimeMono.copy(
+                                            color = Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        ),
+                                    )
+                                }
                                 val isMobile = onBackClick != null || LocalConfiguration.current.screenWidthDp < 600
                                 if (!isMobile && channel.number > 0) {
                                     Text(
@@ -524,6 +553,22 @@ fun FullscreenHud(
                             )
                         }
 
+                        // What the programme is about, when the guide has it.
+                        val description = now?.description?.trim().orEmpty()
+                        if (description.isNotEmpty()) {
+                            Text(
+                                text = description,
+                                style = LiveType.CellTitle.copy(
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    fontSize = if (touchControls) 12.sp else 14.sp,
+                                    lineHeight = if (touchControls) 16.sp else 19.sp,
+                                ),
+                                maxLines = if (touchControls) 2 else 3,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth(if (touchControls) 1f else 0.8f),
+                            )
+                        }
+
                         // Next programme
                         if (next != null) {
                             Row(
@@ -555,6 +600,17 @@ fun FullscreenHud(
                 // Programme progress, always visible so the info bar alone shows how far along it is.
                 if (!showControls) {
                     PlayerProgressLine(progress = progress)
+                    // Scrubbing from the remote without the controls: say where the press lands.
+                    if (scrubPreviewMs != null && totalShowMs > 0L) {
+                        Text(
+                            text = "$positionText / ${formatPlaybackDuration(totalShowMs)}",
+                            style = LiveType.TimeMono.copy(
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
                 }
 
                 // Seek bar and control buttons together are "the controls".
@@ -568,7 +624,9 @@ fun FullscreenHud(
                         progress = progress,
                         positionMs = elapsedShowMs,
                         durationMs = totalShowMs,
-                        onSeekToPosition = onSeekToPosition?.takeIf { seekable },
+                        onSeekToPosition = onSeekToPosition?.takeIf { canSeek },
+                        onScrub = onScrub?.takeIf { canSeek },
+                        onScrubCommit = onScrubCommit,
                         onOpenQuickZap = onOpenQuickZap,
                         onScrubbingChanged = { scrubbing = it },
                     )
@@ -610,7 +668,7 @@ fun FullscreenHud(
                                     label = stringResource(R.string.live_cd_previous_channel),
                                     onClick = { onPreviousCatchupClick?.invoke() },
                                 )
-                                if (seekable) {
+                                if (canSeek) {
                                     PlayerActionButton(
                                         icon = Icons.Filled.Replay10,
                                         label = stringResource(R.string.live_player_back_10),
@@ -627,7 +685,7 @@ fun FullscreenHud(
                                         onPlayPauseClick?.invoke()
                                     },
                                 )
-                                if (forwardEnabled) {
+                                if (canForward) {
                                     PlayerActionButton(
                                         icon = Icons.Filled.Forward10,
                                         label = stringResource(R.string.live_player_forward_10),
@@ -651,7 +709,7 @@ fun FullscreenHud(
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (isCatchupMode) {
+                                if (isCatchupMode || behindLive) {
                                     PlayerChipButton(
                                         modifier = Modifier.align(Alignment.CenterVertically),
                                         icon = Icons.Filled.FiberManualRecord,
@@ -838,6 +896,8 @@ internal fun HudSeekBar(
     onSeekToPosition: ((Long) -> Unit)?,
     onOpenQuickZap: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    onScrub: ((Int, Boolean) -> Unit)? = null,
+    onScrubCommit: (() -> Boolean)? = null,
     onScrubbingChanged: (Boolean) -> Unit = {},
 ) {
     if (LocalDeviceType.current.isTouchDevice()) {
@@ -874,7 +934,15 @@ internal fun HudSeekBar(
             .onKeyEvent { event ->
                 if (event.type == KeyEventType.KeyDown) {
                     val stepMs = 10_000L
-                    when (event.nativeKeyEvent.keyCode) {
+                    val keyCode = event.nativeKeyEvent.keyCode
+                    if (onScrub != null &&
+                        (keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT || keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT)
+                    ) {
+                        onScrub(if (keyCode == AndroidKeyEvent.KEYCODE_DPAD_LEFT) -1 else 1, event.nativeKeyEvent.repeatCount > 0)
+                        return@onKeyEvent true
+                    }
+                    when (keyCode) {
+                        AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER -> onScrubCommit?.invoke() == true
                         AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
                             if (onSeekToPosition != null) {
                                 val newPos = (positionMs - stepMs).coerceAtLeast(0L)

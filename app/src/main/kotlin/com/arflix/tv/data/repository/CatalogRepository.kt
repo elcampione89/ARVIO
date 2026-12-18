@@ -855,6 +855,9 @@ class CatalogRepository @Inject constructor(
     ): CatalogConfig? {
         if (com.arflix.tv.data.model.SportsAddonCapabilities.isSportsLiveTvAddon(addon) &&
             com.arflix.tv.data.model.SportsAddonCapabilities.isSportsCatalog(catalog)) return null
+        // 24/7 channel catalogs belong to Live TV (AddonLiveChannels), not to Home rows
+        // or the Library's lists, where their channels showed up as movies.
+        if (AddonLiveChannels.isChannelCatalog(addon, catalog)) return null
         val normalizedType = normalizeAddonCatalogType(catalog.type) ?: return null
         val catalogId = catalog.id.trim().takeIf { it.isNotBlank() } ?: return null
         val hasRequiredExtras = catalog.extra
@@ -1130,6 +1133,19 @@ class CatalogRepository @Inject constructor(
              else hidden + ids + ArvioCollections.DISABLED_MARKER).toList()
         )
         ensurePreinstalledDefaults(MediaRepository.buildPreinstalledDefaults())
+    }
+
+    /**
+     * Undo the removal of one built-in row: drop its hidden mark and put it back at its
+     * default place. Removing a built-in row in Settings > Catalogs hides it for good (and
+     * the hidden list syncs), so without this there was no way to get it back.
+     */
+    suspend fun restorePreinstalledCatalog(catalogId: String): Boolean {
+        val hidden = getHiddenPreinstalledCatalogIdsForActiveProfile()
+        if (catalogId !in hidden) return false
+        setHiddenPreinstalledCatalogIdsForActiveProfile(hidden - catalogId)
+        ensurePreinstalledDefaults(MediaRepository.buildPreinstalledDefaults())
+        return true
     }
 
     suspend fun removeCatalogPack(packId: String): Result<Unit> {

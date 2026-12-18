@@ -1,5 +1,7 @@
 package com.arflix.tv.navigation
 
+import com.arflix.tv.ui.theme.Motion
+
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -132,6 +134,11 @@ sealed class Screen(val route: String) {
         }
     }
     data object TelegramSettings : Screen("telegram_settings")
+    data object UsenetSettings : Screen("usenet_settings")
+    data object TelegramGroup : Screen("telegram_group/{chatId}?title={title}") {
+        fun createRoute(chatId: Long, title: String): String =
+            "telegram_group/$chatId?title=${android.net.Uri.encode(title)}"
+    }
     data object ProfileSelection : Screen("profile_selection")
 
     data object Details : Screen("details/{mediaType}/{mediaId}?initialSeason={initialSeason}&initialEpisode={initialEpisode}&autoPlay={autoPlay}") {
@@ -300,6 +307,7 @@ fun AppNavigation(
         }
     }
 
+    com.arflix.tv.ui.components.PlayReviewPromptEffect(navController)
     val touchNav = com.arflix.tv.util.LocalDeviceType.current.isTouchDevice()
     Box(Modifier.fillMaxSize()) {
     NavHost(
@@ -313,23 +321,23 @@ fun AppNavigation(
         // a settings section) gently grows in from 96% and returning settles it back.
         enterTransition = {
             if (touchNav && !isTopLevelRoute(targetState.destination.route)) {
-                fadeIn(navTween(260)) + androidx.compose.animation.scaleIn(navTween(320), initialScale = 0.96f)
-            } else fadeIn(navTween(if (touchNav) 220 else 180))
+                fadeIn(Motion.enter(Motion.STANDARD)) + androidx.compose.animation.scaleIn(Motion.enter(Motion.EMPHASIS), initialScale = 0.96f)
+            } else fadeIn(Motion.enter(Motion.STANDARD))
         },
         exitTransition = {
             if (touchNav && !isTopLevelRoute(targetState.destination.route)) {
-                fadeOut(navTween(200)) + androidx.compose.animation.scaleOut(navTween(320), targetScale = 1.02f)
-            } else fadeOut(navTween(140))
+                fadeOut(Motion.exit(Motion.QUICK)) + androidx.compose.animation.scaleOut(Motion.exit(Motion.EMPHASIS), targetScale = 1.02f)
+            } else fadeOut(Motion.exit(Motion.QUICK))
         },
         popEnterTransition = {
             if (touchNav && !isTopLevelRoute(initialState.destination.route)) {
-                fadeIn(navTween(240)) + androidx.compose.animation.scaleIn(navTween(300), initialScale = 1.02f)
-            } else fadeIn(navTween(if (touchNav) 220 else 180))
+                fadeIn(Motion.enter(Motion.STANDARD)) + androidx.compose.animation.scaleIn(Motion.enter(Motion.EMPHASIS), initialScale = 1.02f)
+            } else fadeIn(Motion.enter(Motion.STANDARD))
         },
         popExitTransition = {
             if (touchNav && !isTopLevelRoute(initialState.destination.route)) {
-                fadeOut(navTween(180)) + androidx.compose.animation.scaleOut(navTween(260), targetScale = 0.96f)
-            } else fadeOut(navTween(140))
+                fadeOut(Motion.exit(Motion.QUICK)) + androidx.compose.animation.scaleOut(Motion.exit(Motion.EMPHASIS), targetScale = 0.96f)
+            } else fadeOut(Motion.exit(Motion.QUICK))
         }
     ) {
         // Login screen
@@ -415,10 +423,18 @@ fun AppNavigation(
                         onSwitchProfile()
                         navController.navigateToProfileSelection()
                     },
-                    onExitApp = onExitApp
+                    onExitApp = onExitApp,
+                    onNavigateToTelegramGroup = { chatId, title ->
+                        navController.navigate(Screen.TelegramGroup.createRoute(chatId, title))
+                    }
                 )
               }
             }
+            // First start without any source: show where to add one (once).
+            com.arflix.tv.ui.screens.home.HomeGetStartedPrompt(
+                enabled = currentProfile != null && !isKidsProfile,
+                onOpenSettings = { section -> navigateTopLevel(Screen.Settings.createRoute(initialSection = section)) }
+            )
         }
 
         // Search screen
@@ -489,8 +505,9 @@ fun AppNavigation(
             arguments = listOf(navArgument("openCalendar") { type = NavType.BoolType; defaultValue = false })
         ) { entry ->
             NavigationRailScreen(navigationRailInset, bottomInset = navigationRailBottomInset) {
+                // The Calendar pane starts its own load when that tab is shown; opening
+                // Library on another tab must not fetch a month of releases.
                 DisposableEffect(calendarViewModel) {
-                    calendarViewModel.onVisible()
                     onDispose { calendarViewModel.onHidden() }
                 }
                 WatchlistScreen(
@@ -601,6 +618,7 @@ fun AppNavigation(
                     onNavigateToTv = { navigateTopLevel(Screen.Tv.createRoute()) },
                     onNavigateToWatchlist = { navigateTopLevel(Screen.Watchlist.route) },
                     onNavigateToTelegramSettings = { navController.navigate(Screen.TelegramSettings.route) },
+                    onNavigateToUsenetSettings = { navController.navigate(Screen.UsenetSettings.route) },
                     onSwitchProfile = {
                         onSwitchProfile()
                         navController.navigateToProfileSelection()
@@ -620,6 +638,27 @@ fun AppNavigation(
         // Telegram settings screen
         composable(Screen.TelegramSettings.route) {
             TelegramSettingsScreen(onBack = { navController.popBackStack() })
+        }
+
+        // Usenet settings screen (provider + Newznab indexers)
+        composable(Screen.UsenetSettings.route) {
+            com.arflix.tv.ui.screens.settings.usenet.UsenetSettingsScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(
+            route = Screen.TelegramGroup.route,
+            arguments = listOf(
+                navArgument("chatId") { type = NavType.StringType },
+                navArgument("title") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                }
+            )
+        ) { backStackEntry ->
+            com.arflix.tv.ui.screens.telegram.TelegramGroupScreen(
+                title = backStackEntry.arguments?.getString("title").orEmpty(),
+                onBack = { navController.popBackStack() }
+            )
         }
 
         // Profile selection screen
@@ -647,10 +686,10 @@ fun AppNavigation(
             // Opening a collection zooms it up out of its tile (TV and phones), and going back
             // settles it into the page underneath, so the folder feels like it opens.
             enterTransition = {
-                fadeIn(navTween(280)) + androidx.compose.animation.scaleIn(navTween(420), initialScale = 0.9f)
+                fadeIn(Motion.enter(Motion.EMPHASIS)) + androidx.compose.animation.scaleIn(Motion.enter(Motion.EMPHASIS + 120), initialScale = 0.9f)
             },
             popExitTransition = {
-                fadeOut(navTween(220)) + androidx.compose.animation.scaleOut(navTween(300), targetScale = 0.92f)
+                fadeOut(Motion.exit(Motion.STANDARD)) + androidx.compose.animation.scaleOut(Motion.exit(Motion.EMPHASIS), targetScale = 0.92f)
             }
         ) { backStackEntry ->
             val catalogId = backStackEntry.arguments?.getString("catalogId").orEmpty()
@@ -963,9 +1002,6 @@ fun AppNavigation(
     )
     }
 }
-
-private fun <T> navTween(ms: Int) =
-    androidx.compose.animation.core.tween<T>(ms, easing = androidx.compose.animation.core.FastOutSlowInEasing)
 
 /** The tab destinations; moving between them is a crossfade, never a zoom. */
 private val TopLevelRoutes = setOf("home", "search", "watchlist", "tv", "music", "news", "settings", "profile_selection", "player", "login")

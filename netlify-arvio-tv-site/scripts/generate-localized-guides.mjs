@@ -290,8 +290,8 @@ const locales = {
         ],
         stepsTitle: "Encontre e ajuste a faixa certa.",
         steps: [
-          ["Abra as legendas", "Durante a reprodução, abra o seletor e veja as faixas disponíveis."],
-          ["Escolha idioma e estilo", "Selecione a faixa e aplique as preferências de aparência do perfil."],
+          ["Escolha uma faixa", "Durante a reprodução no Android TV, abra os controles do player e selecione o ícone CC para escolher a faixa de legenda."],
+          ["Ajuste o tamanho e a posição", "Ao lado do ícone CC, abra Configurações de legenda. Selecione Tamanho ou Posição vertical e use as setas esquerda e direita do controle remoto para ajustar."],
           ["Use IA quando necessário", "Configure sua própria credencial compatível e traduza somente quando esse recurso for útil."]
         ],
         faq: [
@@ -819,12 +819,38 @@ for (const file of fs.existsSync(localeDir) ? fs.readdirSync(localeDir).filter((
   for (const route of standaloneGuideRoutes) if (data.standaloneLabels?.[route.route]) route.labels[key] = data.standaloneLabels[route.route];
   extraLocaleKeys.push(key);
 }
+// "Lite" languages have only a homepage and a guides directory (slugs.home and
+// slugs.guides, no pageData); their guide cards open the English guides.
+const hasPage = (pageKey, localeKey) => Boolean(pageMap[pageKey][localeKey]);
 const localeKeys = ["pt", "es", ...extraLocaleKeys];
+const homepageLocaleDir = path.join(siteRoot, "scripts/homepage-locales");
+const fullHomepageKeys = new Set(["pt", "es", ...(fs.existsSync(homepageLocaleDir) ? fs.readdirSync(homepageLocaleDir).filter((name) => name.endsWith(".json")).map((name) => name.replace(/\.json$/, "")) : [])]);
 const premiumRoutesFile = path.join(siteRoot, "premium/localized-routes.json");
 const premiumRoutes = fs.existsSync(premiumRoutesFile) ? JSON.parse(fs.readFileSync(premiumRoutesFile, "utf8")) : [];
 
-const privacyLabels = { pt: "Privacidade", es: "Privacidad", de: "Datenschutz", fr: "Confidentialité", nl: "Privacy", it: "Privacy", sv: "Integritet", da: "Privatliv", nb: "Personvern", fi: "Tietosuoja", hi: "गोपनीयता", he: "פרטיות" };
-const languageNames = { pt: "Português (Brasil)", es: "Español", de: "Deutsch", fr: "Français", nl: "Nederlands", it: "Italiano", sv: "Svenska", da: "Dansk", nb: "Norsk", fi: "Suomi", hi: "हिन्दी", he: "עברית" };
+const privacyLabels = { pt: "Privacidade", es: "Privacidad", de: "Datenschutz", fr: "Confidentialité", nl: "Privacy", it: "Privacy", sv: "Integritet", da: "Privatliv", nb: "Personvern", fi: "Tietosuoja", hi: "गोपनीयता", he: "פרטיות", zh: "隐私", ar: "الخصوصية", bn: "গোপনীয়তা", ru: "Конфиденциальность", id: "Privasi", ur: "رازداری" };
+const languageNames = { pt: "Português (Brasil)", es: "Español", de: "Deutsch", fr: "Français", nl: "Nederlands", it: "Italiano", sv: "Svenska", da: "Dansk", nb: "Norsk", fi: "Suomi", hi: "हिन्दी", he: "עברית", zh: "简体中文", ar: "العربية", bn: "বাংলা", ru: "Русский", id: "Bahasa Indonesia", ur: "اردو" };
+
+// Automatic language choice. arvio.tv/ sends a first-time visitor whose browser
+// prefers one of the site languages to the same homepage in that language (only
+// languages with the full homepage translation, never a simpler page). A
+// language picked on the site (a homepage reached by a link from arvio.tv, or
+// ?lang=en) is remembered and wins from then on.
+function languageRedirectScript() {
+  const homes = Object.fromEntries(localeKeys.filter((key) => fullHomepageKeys.has(key)).map((key) => [pageMap.home[key].replaceAll("/", ""), pageMap.home[key]]));
+  return `<!-- lang-redirect:start --><script>(function(){try{var m=${JSON.stringify(homes)},ls=window.localStorage,p=location.pathname,seg=p.split("/")[1],cur=m[seg]?seg:"en",r=document.referrer;if(/[?&]lang=en\\b/.test(location.search)){ls.setItem("arvio-lang","en");return}if(r&&r.indexOf(location.origin+"/")===0){if(p===m[seg]||p==="/")ls.setItem("arvio-lang",cur);return}if(p!=="/")return;var s=ls.getItem("arvio-lang");if(!s){var L=navigator.languages&&navigator.languages.length?navigator.languages:[navigator.language||""];for(var i=0;i<L.length&&!s;i++){var l=String(L[i]).toLowerCase(),b=l.split("-")[0];if(b==="en")s="en";else if(m[l])s=l;else if(b==="pt")s="pt-br";else if(b==="nb"||b==="nn")s="no";else if(b==="zh"){if(!/-(tw|hk|mo|hant)/.test(l))s="zh"}else if(m[b])s=b}}if(s&&s!=="en"&&m[s])location.replace(m[s]+location.search+location.hash)}catch(e){}})();</script><!-- lang-redirect:end -->`;
+}
+
+function addLanguageRedirect(file) {
+  let html = fs.readFileSync(file, "utf8");
+  const block = languageRedirectScript();
+  if (/<!-- lang-redirect:start -->[\s\S]*?<!-- lang-redirect:end -->/.test(html)) html = html.replace(/<!-- lang-redirect:start -->[\s\S]*?<!-- lang-redirect:end -->/, () => block);
+  else html = html.replace(/(<meta name="viewport"[^>]*>)/, (match) => `${match}\n  ${block}`);
+  // Footer language picker on the main homepage (copied into pt-BR and es).
+  const links = `<a href="/" lang="en" hreflang="en">English</a>` + localeKeys.map((key) => `<a href="${pageMap.home[key]}" lang="${locales[key].htmlLang}" hreflang="${locales[key].hreflang}">${languageNames[key]}</a>`).join("");
+  html = html.replace(/(<nav aria-label="Language" class="language-links">)[\s\S]*?(<\/nav>)/, (_, start, end) => start + links + end);
+  fs.writeFileSync(file, html, "utf8");
+}
 
 function absolute(urlPath) {
   return `${baseUrl}${urlPath}`;
@@ -951,7 +977,8 @@ function renderDirectory(localeKey, isHome = false) {
   }).join("");
   const cards = extraCards + Object.keys(directoryLabels[localeKey]).map((pageKey) => {
     const [category, title, description] = directoryLabels[localeKey][pageKey];
-    return `<a class="guide-card" href="${pageMap[pageKey][localeKey]}"><small>${category}</small><h2>${title}</h2><p>${description}</p></a>`;
+    const href = hasPage(pageKey, localeKey) ? pageMap[pageKey][localeKey] : `${pageMap[pageKey].en}" hreflang="en`;
+    return `<a class="guide-card" href="${href}"><small>${category}</small><h2>${title}</h2><p>${description}</p></a>`;
   }).join("");
   const graphType = isHome ? "WebPage" : "CollectionPage";
   const json = JSON.stringify({
@@ -970,8 +997,9 @@ function renderDirectory(localeKey, isHome = false) {
   // iPhone, iPad, Mac and Windows visitors can't use the Android app: lead with
   // ARVIO Web and its price there. Android, TV and unknown devices keep the
   // free app first (same rule as the English homepage).
+  const socialProof = locale.socialProofCount && locale.socialProofLabel ? `<p class="hero-proof"><span class="hero-proof-dot" aria-hidden="true"></span><strong>${locale.socialProofCount}</strong><span>${locale.socialProofLabel}</span></p>` : "";
   const deviceHero = premiumHome && locale.priceNote ? `<p class="hero-price-note" data-premium-pricing-home data-device-price-summary hidden>${locale.priceNote}</p><script>(function(){var n=navigator,u=n.userAgent||'',p=(n.userAgentData&&n.userAgentData.platform)||n.platform||'';if(/Android/i.test(u+' '+p))return;if(!(/iPhone|iPod|iPad/.test(u)||(/Macintosh/.test(u)&&n.maxTouchPoints>1)||/Macintosh|Mac OS X|Windows/.test(u)||/^(mac|win)/i.test(p)))return;var a=document.getElementById('hero-actions'),apk=a&&a.querySelector('.hero-apk'),web=a&&a.querySelector('.hero-web');if(!apk||!web)return;a.insertBefore(web,apk);web.classList.remove('secondary');apk.classList.add('secondary');var note=document.querySelector('.hero-price-note');if(note)note.hidden=false;var play=document.querySelector('.site-header .play-link');if(play){play.href=web.getAttribute('href');play.textContent=web.textContent;}})();</script>` : "";
-  const intro = isHome ? `<section class="hero"><img class="hero-media" src="/assets/${images.home}" alt="${heroAlt}"><div class="hero-shade" aria-hidden="true"></div><div class="hero-content"><nav class="breadcrumb" aria-label="${locale.breadcrumb}"><span>ARVIO</span></nav><p class="eyebrow">${copy.eyebrow}</p><h1>${copy.h1}</h1><p class="hero-copy">${copy.lead}</p><div class="actions"${premiumHome ? ' id="hero-actions"' : ""}><a class="button${premiumHome ? " hero-apk" : ""}" href="${playUrl}">${locale.install}</a><a class="button secondary" href="${pageMap.guides[localeKey]}">${copy.guidesButton}</a>${premiumHome}</div>${deviceHero}</div></section>` : `<section class="guide-intro"><div class="shell"><nav class="breadcrumb" aria-label="${locale.breadcrumb}"><a href="${pageMap.home[localeKey]}">ARVIO</a><span aria-hidden="true">/</span><span>${locale.guides}</span></nav><p class="eyebrow">${copy.eyebrow}</p><h1>${copy.h1}</h1><p class="lead">${copy.lead}</p></div></section>`;
+  const intro = isHome ? `<section class="hero"><img class="hero-media" src="/assets/${images.home}" alt="${heroAlt}"><div class="hero-shade" aria-hidden="true"></div><div class="hero-content"><nav class="breadcrumb" aria-label="${locale.breadcrumb}"><span>ARVIO</span></nav><p class="eyebrow">${copy.eyebrow}</p><h1>${copy.h1}</h1><p class="hero-copy">${copy.lead}</p><div class="actions"${premiumHome ? ' id="hero-actions"' : ""}><a class="button${premiumHome ? " hero-apk" : ""}" href="${playUrl}">${locale.install}</a><a class="button secondary" href="${pageMap.guides[localeKey]}">${copy.guidesButton}</a>${premiumHome}</div>${socialProof}${deviceHero}</div></section>` : `<section class="guide-intro"><div class="shell"><nav class="breadcrumb" aria-label="${locale.breadcrumb}"><a href="${pageMap.home[localeKey]}">ARVIO</a><span aria-hidden="true">/</span><span>${locale.guides}</span></nav><p class="eyebrow">${copy.eyebrow}</p><h1>${copy.h1}</h1><p class="lead">${copy.lead}</p></div></section>`;
   const sectionHeading = isHome ? `<div class="section-head"><h2>${copy.sectionTitle}</h2><p>${copy.sectionCopy}</p></div>` : "";
   const noteTitle = isHome ? locale.softwareBoundaryTitle : copy.noteTitle;
   const ctaTitle = isHome ? copy.freeTitle : copy.ctaTitle;
@@ -988,7 +1016,9 @@ function renderDirectory(localeKey, isHome = false) {
   <meta property="og:type" content="website"><meta property="og:site_name" content="ARVIO"><meta property="og:locale" content="${ogLocales[localeKey]}"><meta property="og:title" content="${copy.title}"><meta property="og:description" content="${copy.description}"><meta property="og:url" content="${absolute(route)}"><meta property="og:image" content="${baseUrl}/assets/arvio-social.webp">
   <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${copy.title}"><meta name="twitter:description" content="${copy.description}"><meta name="twitter:image" content="${baseUrl}/assets/arvio-social.webp">
   <script type="application/ld+json">${json}</script>
-  <script defer src="/assets/premium-journey.js?v=2"></script>${premiumHome ? '\n  <script defer src="/assets/premium-pricing.js?v=1"></script>' : ""}
+  ${isHome ? languageRedirectScript() : ""}
+  <script defer src="/assets/premium-journey.js?v=2"></script>
+  <script defer src="/assets/support-nudge.js?v=1"></script>${premiumHome ? '\n  <script defer src="/assets/premium-pricing.js?v=1"></script>' : ""}
 </head>
 <body>
   ${header(localeKey, key)}
@@ -1033,6 +1063,7 @@ function writeSitemap() {
   const entries = [];
   for (const [key, routes] of Object.entries(pageMap)) {
     for (const localeKey of ["en", ...localeKeys]) {
+      if (!routes[localeKey]) continue;
       const updated = existingDates.get(absolute(routes[localeKey])) || (key === "guides" ? "2026-10-02" : lastmod);
       entries.push(`  <url>\n    <loc>${absolute(routes[localeKey])}</loc>\n    <lastmod>${updated}</lastmod>\n    <changefreq>${key === "home" ? "weekly" : "monthly"}</changefreq>\n    <priority>${localeKey === "en" ? priorities[key] : Math.max(Number(priorities[key]) - 0.1, 0.6).toFixed(1)}</priority>\n  </url>`);
     }
@@ -1049,14 +1080,16 @@ const directoriesOnly = process.argv.includes("--directories-only");
 for (const localeKey of localeKeys) {
   writeRoute(pageMap.guides[localeKey], renderDirectory(localeKey, false));
   if (directoriesOnly) continue;
-  for (const key of Object.keys(locales[localeKey].pageData)) {
+  for (const key of Object.keys(locales[localeKey].pageData ?? {})) {
     writeRoute(pageMap[key][localeKey], renderFeaturePage(localeKey, key));
   }
-  // pt and es have full homepages (generate-localized-homepages.mjs); the others get the directory homepage.
-  if (extraLocaleKeys.includes(localeKey)) writeRoute(pageMap.home[localeKey], renderDirectory(localeKey, true));
+  // pt, es and every language in scripts/homepage-locales/ get the full homepage
+  // (generate-localized-homepages.mjs); the others get the directory homepage.
+  if (extraLocaleKeys.includes(localeKey) && !fullHomepageKeys.has(localeKey)) writeRoute(pageMap.home[localeKey], renderDirectory(localeKey, true));
 }
 
 if (!directoriesOnly) for (const key of Object.keys(pageMap)) addEnglishHreflang(key);
+if (!directoriesOnly) addLanguageRedirect(path.join(siteRoot, "index.html"));
 writeSitemap();
 if (!directoriesOnly) await import("./generate-localized-homepages.mjs");
 

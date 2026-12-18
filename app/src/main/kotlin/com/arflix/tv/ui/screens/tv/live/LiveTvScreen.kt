@@ -35,7 +35,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.window.Dialog
+import com.arflix.tv.ui.theme.MotionDialog as Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.draw.clip
@@ -130,6 +130,7 @@ import com.arflix.tv.ui.screens.player.subtitles.RTL_LANGUAGES
 import com.arflix.tv.ui.screens.tv.live.aisubs.GeminiCaptionTranslator
 import com.arflix.tv.ui.screens.tv.live.aisubs.GeminiSegmentEngine
 import com.arflix.tv.ui.screens.tv.live.aisubs.LiveTapExtractorsFactory
+import com.arflix.tv.ui.screens.tv.live.aisubs.LiveTapSinks
 import com.arflix.tv.ui.screens.tv.live.aisubs.LiveAiSubsPrefs
 import com.arflix.tv.ui.screens.tv.live.aisubs.LiveAiSubsSettings
 import com.arflix.tv.ui.screens.tv.live.aisubs.LiveAiSubsStatus
@@ -221,7 +222,6 @@ private const val ChannelInitialLoadedRows = 144
 private const val GuidePagedLoadStepRows = 192
 private const val GuideVisibleFirstRows = 28
 private const val GuideVisibleFirstRowsAllChannels = 18
-private const val CatchupSeekStepMs = 30_000L
 // The EPG index query chunks its own channel-id arguments. Keeping the outer
 // scan batch larger avoids reopening the same SQLite cursors dozens of times
 // for a 50k+ provider while keeping event/channel maps bounded on TV.
@@ -1526,6 +1526,8 @@ fun LiveTvScreen(
         }
     }
     val playingChannel = indexedPlayingChannel ?: retainedPlayingChannel?.takeIf { it.id == playingChannelId }
+    AddonStreamPrefetchEffect(viewModel, focusedChannelId, playingChannelId, filteredChannels, filteredChannelIndexById,
+        channelsReady = state.tvSessionLoaded && state.snapshot.channels.isNotEmpty())
     val catchupUrlAnchorOffsetMs = remember(playingChannel?.source, catchupPlaybackOffsetMs) {
         playingChannel?.source?.catchupUrlAnchorOffset(catchupPlaybackOffsetMs) ?: 0L
     }
@@ -2320,7 +2322,7 @@ fun LiveTvScreen(
             if (state.snapshot.loadedAt.toEpochMilli() > 0L) {
                 var stages = ""
                 val found = runCatching {
-                    withContext(Dispatchers.IO) {
+                    withContext(Dispatchers.IO + com.arflix.tv.util.BackgroundThreadPriority) {
                         val raw = SPORTS_NETWORKS.flatMap { it.prefixes }.distinct().flatMap { prefix ->
                             viewModel.iptvRepository.pagedSearchChannels(prefix, 60)
                         }.distinctBy { it.id }
@@ -2446,6 +2448,7 @@ fun LiveTvScreen(
     var liveSleepMinutes by remember { mutableIntStateOf(0) }
     var liveSleepAtMs by remember { mutableStateOf<Long?>(null) }
     var audioPickerOpen by remember { mutableStateOf(false) }
+    var liveNightAudio by remember { mutableStateOf(LivePlayerPrefs.nightAudio(context)) }
     var sourcesLoading by remember { mutableStateOf(false) }
     var sourcesFailed by remember { mutableStateOf(false) }
     var sourcesVariants by remember { mutableStateOf<List<EnrichedChannel>>(emptyList()) }
@@ -2583,9 +2586,11 @@ fun LiveTvScreen(
         val anchor = guideQueryBucket * 15L * 60_000L
         val fixes = guideFixes
         val guideId = fixes.guideChannelOf(id) ?: return@LaunchedEffect
+        // Back as far as the archive goes, so the day rail reaches every replayable day.
+        val pastMs = maxOf(VisibleGuidePastWindowMs, IptvGuideHistory.days((guideChannel ?: playingChannel)?.source) * IptvGuideHistory.DAY_MS)
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                viewModel.iptvRepository.indexedGuideWindow(setOf(guideId), anchor - VisibleGuidePastWindowMs, anchor + ChannelScheduleFutureWindowMs)[guideId]
+                viewModel.iptvRepository.indexedGuideWindow(setOf(guideId), anchor - pastMs, anchor + ChannelScheduleFutureWindowMs)[guideId]
                     ?.let { com.arflix.tv.data.repository.shiftGuide(it, fixes.offsetMsFor(guideId)) }
             }.getOrNull()
         }
@@ -2997,6 +3002,7 @@ fun LiveTvScreen(
             canRestart = guide?.now?.let { IptvGuideHistory.canReplay(channel.source, it, nowMs) } == true,
             hasNextShow = guide?.next != null,
             groupName = channel.source.group.trim().takeIf { it.isNotBlank() },
+            channel = channel,
         )
     }
 
@@ -3121,14 +3127,18 @@ fun LiveTvScreen(
     // A game opened full screen from multiview comes back to the board on Back.
     var multiviewReturnPending by remember { mutableStateOf(false) }
 
-    fun multiviewTileFor(event: SportsGuideEvent, channels: List<IptvChannel>): MultiviewTile? {
-        val ordered = channels.distinctBy { it.id }
-        val first = ordered.firstOrNull() ?: return null
-        return MultiviewTile(key = "game:${event.id}", title = event.title, channel = first, alternates = ordered.drop(1).take(4))
+    // The board only draws outside fullscreen (issue #1173): opening it from the fullscreen
+    // player's channel menu has to drop back to the guide first, or nothing appears.
+    fun showMultiview() {
+        if (isFullScreen) {
+            fullscreenGuideOpen = false
+            isFullScreen = false
+        }
+        multiviewOpen = true
     }
 
     fun addToMultiview(event: SportsGuideEvent, channels: List<IptvChannel>) {
-        val tile = multiviewTileFor(event, channels) ?: return
+        val tile = sportsMultiviewTile(event, channels, System.currentTimeMillis()) ?: return
         when (val result = multiviewTiles.adding(tile, multiviewCapacity)) {
             is MultiviewAddResult.Added -> multiviewTiles = result.tiles
             is MultiviewAddResult.AlreadyThere -> Unit
@@ -3136,12 +3146,12 @@ fun LiveTvScreen(
                 context, context.getString(R.string.multiview_full, multiviewCapacity), android.widget.Toast.LENGTH_LONG,
             ).show()
         }
-        multiviewOpen = true
+        showMultiview()
     }
 
     /** A channel's menu, "Watch in multiview": the playing channel joins too, so the first add already splits. */
-    fun addChannelToMultiview(channelId: String) {
-        val channel = visibleEnrichedState.value.index.byId[channelId]
+    fun addChannelToMultiview(channelId: String, menuChannel: EnrichedChannel? = null) {
+        val channel = menuChannel ?: visibleEnrichedState.value.index.byId[channelId]
             ?: allDisplayChannels.firstOrNull { it.id == channelId } ?: return
         val playing = playingChannel?.takeIf { playingCatchupProgram == null }?.let { channelMultiviewTile(it.source) }
         when (val result = multiviewTiles.addingChannel(channelMultiviewTile(channel.source), playing, multiviewCapacity)) {
@@ -3151,7 +3161,7 @@ fun LiveTvScreen(
                 context, context.getString(R.string.multiview_full_channels, multiviewCapacity), android.widget.Toast.LENGTH_LONG,
             ).show()
         }
-        multiviewOpen = true
+        showMultiview()
     }
 
     fun toggleRecording(event: SportsGuideEvent, channels: List<IptvChannel>) {
@@ -3385,6 +3395,7 @@ fun LiveTvScreen(
     val livePlaybackBufferProfile = remember(context) { liveBufferProfileFor(context) }
     val liveLoadControl = remember(livePlaybackBufferProfile) { buildLiveLoadControl(livePlaybackBufferProfile) }
     val exoPlayer = remember(liveLoadControl) { buildLiveExoPlayer(context, mediaSourceFactory, liveLoadControl) }
+    val liveTimeshift = remember(exoPlayer) { LiveTimeshift(context, exoPlayer) }
 
     val liveNetwork = rememberIptvNetworkWatch()
     val liveStreamGate = remember(exoPlayer) {
@@ -3403,6 +3414,7 @@ fun LiveTvScreen(
     }
     DisposableEffect(exoPlayer, iptvHttpClient) {
         onDispose {
+            liveTimeshift.release()
             exoPlayer.release()
             liveStreamGate.close()
             playbackConnections.cancelAllAsync(iptvHttpClient)
@@ -3787,6 +3799,7 @@ fun LiveTvScreen(
         playerIsBuffering = true
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        liveTimeshift.close()
         liveAccountBusy = null
         liveReadySinceMs = null
         val streamSession = liveStreamGate.openSession()
@@ -3841,16 +3854,32 @@ fun LiveTvScreen(
                 .setLoadErrorHandlingPolicy(IptvLoadErrorHandlingPolicy())
                 .createMediaSource(mediaItem)
         } else {
-            DefaultMediaSourceFactory(context, LiveTapExtractorsFactory(iptvExtractorsFactory(), liveTapSinks))
-                .setDataSourceFactory(sourceDataFactory)
-                .setLoadErrorHandlingPolicy(
-                    IptvLoadErrorHandlingPolicy(
-                        liveMidStreamDrop(
-                            mediaItem, streamSession != null, liveStreamGate.panelCheckAllowed, isCatchup = playingCatchupProgram != null,
-                            isStalker = playingChannel?.source?.id?.startsWith("stalker:") == true,
-                        )
-                    )
-                ).createMediaSource(mediaItem)
+            val midStreamDrop = liveMidStreamDrop(
+                mediaItem, streamSession != null, liveStreamGate.panelCheckAllowed, isCatchup = playingCatchupProgram != null,
+                isStalker = playingChannel?.source?.id?.startsWith("stalker:") == true,
+            )
+            val buildProgressive = { dataFactory: androidx.media3.datasource.DataSource.Factory, sinks: LiveTapSinks ->
+                DefaultMediaSourceFactory(context, LiveTapExtractorsFactory(iptvExtractorsFactory(), sinks))
+                    .setDataSourceFactory(dataFactory)
+                    .setLoadErrorHandlingPolicy(IptvLoadErrorHandlingPolicy(midStreamDrop))
+                    .createMediaSource(mediaItem)
+            }
+            // Timeshift (issue #1010): plain live channels play through a disk buffer that keeps recording while paused.
+            val timeshiftSource = if (playingCatchupProgram == null && drmInfo == null) {
+                var firstSinks: LiveTapSinks? = liveTapSinks
+                liveTimeshift.begin(sourceDataFactory, stream, reconnect = streamSession == null) { dataFactory ->
+                    val sinks = firstSinks ?: run {
+                        liveAiSession.onNewSource()
+                        liveAiSession.pipeline.newSinks()
+                    }
+                    firstSinks = null
+                    buildProgressive(dataFactory, sinks)
+                }
+            } else {
+                liveTimeshift.close()
+                null
+            }
+            timeshiftSource ?: buildProgressive(sourceDataFactory, liveTapSinks)
         }
         if (initialPositionMs > 0L) exoPlayer.setMediaSource(source, initialPositionMs)
         else exoPlayer.setMediaSource(source)
@@ -3984,6 +4013,14 @@ fun LiveTvScreen(
                 playerPositionMs
             }
             val boundedTarget = targetMs.coerceIn(0L, currentElapsed)
+            // Inside the timeshift buffer the bar moves around the recording on disk.
+            val timeshiftStart = liveTimeshift.startTimeMs().takeIf { liveTimeshift.isActive }
+            if (timeshiftStart != null && currentNow != null && currentNow.startUtcMillis > 0L &&
+                currentNow.startUtcMillis + boundedTarget >= timeshiftStart) {
+                liveTimeshift.seekToWallTime(currentNow.startUtcMillis + boundedTarget)
+                hudPokeSignal++
+                return
+            }
             if (boundedTarget >= currentElapsed) {
                 hudPokeSignal++
                 return
@@ -4005,6 +4042,11 @@ fun LiveTvScreen(
                 hudPokeSignal++
             }
         }
+    }
+
+    // Catch-up seeking from the remote previews the position and opens the stream there once.
+    val catchupScrubber = rememberCatchupScrubber(playingCatchupProgram) { target ->
+        if (playingCatchupProgram != null) seekToPosition(target)
     }
 
     fun returnCatchupToLive() {
@@ -4262,6 +4304,8 @@ fun LiveTvScreen(
                     iptvProviderCooldownMs(httpCode ?: 0, null, 0L) > 0L ||
                     (cleanEof && !liveEofRestartAllowed(liveEofRestarts))) {
                     val showFailure = {
+                        // Selecting the channel again (or OK in fullscreen) tunes it again.
+                        liveRetuneOnSelect = true
                         playbackDiagnostic = PlaybackDiagnostic(
                             title = context.getString(R.string.live_diag_playback_failed),
                             detail = "${error.errorCodeName}: ${classifyPlaybackError(error)}",
@@ -4444,12 +4488,12 @@ fun LiveTvScreen(
             },
             onOpenVariants = {
                 channelMenu = null
-                visibleEnrichedState.value.index.byId[menu.channelId]?.let { openVariantPicker(it) }
+                (menu.channel ?: visibleEnrichedState.value.index.byId[menu.channelId])?.let { openVariantPicker(it) }
             },
             canRestart = menu.canRestart,
             onRestart = {
                 channelMenu = null
-                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val channel = (menu.channel ?: visibleEnrichedState.value.index.byId[menu.channelId])
                 val nowMs = System.currentTimeMillis()
                 val live = effectiveGuideNowNext[menu.channelId]?.atTime(nowMs)?.now
                 if (channel != null && live != null) playProgramInFullscreen(live, channel)
@@ -4457,23 +4501,23 @@ fun LiveTvScreen(
             hasNextShow = menu.hasNextShow,
             onNextShow = {
                 channelMenu = null
-                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val channel = (menu.channel ?: visibleEnrichedState.value.index.byId[menu.channelId])
                 val next = effectiveGuideNowNext[menu.channelId]?.atTime(System.currentTimeMillis())?.next
                 if (channel != null && next != null) programmeInfo = ProgramActionData(channel, next)
             },
             onAddToMultiview = {
                 channelMenu = null
-                addChannelToMultiview(menu.channelId)
+                addChannelToMultiview(menu.channelId, menu.channel)
             },
             onFixGuide = {
                 channelMenu = null
-                guideFixChannel = visibleEnrichedState.value.index.byId[menu.channelId]
+                guideFixChannel = (menu.channel ?: visibleEnrichedState.value.index.byId[menu.channelId])
                     ?: visibleEnrichedState.value.all.firstOrNull { it.id == menu.channelId }
             },
             canHideGroup = menu.groupName != null,
             onHideGroup = {
                 channelMenu = null
-                val channel = visibleEnrichedState.value.index.byId[menu.channelId]
+                val channel = (menu.channel ?: visibleEnrichedState.value.index.byId[menu.channelId])
                 val group = menu.groupName
                 if (group != null) {
                     noteGuideUserNavigation()
@@ -4538,6 +4582,7 @@ fun LiveTvScreen(
         }
     }
 
+    val longBack = rememberLiveLongBack()
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -4545,6 +4590,9 @@ fun LiveTvScreen(
             .then(
                 if (!isTouchDevice) {
                     Modifier.onPreviewKeyEvent { event ->
+                        // Long press Back = fullscreen <-> mini-player (older Android only;
+                        // Android 14+ times it through a window Back callback instead).
+                        if (longBack.onKeyEvent(event)) return@onPreviewKeyEvent true
                         // The channel menu is a non-focusable Popup, so the focused channel
                         // row still receives keys. Handle it here at the outermost preview
                         // node and swallow everything — including KeyUp — while it is open,
@@ -5307,6 +5355,17 @@ fun LiveTvScreen(
                             false
                         } else {
                             val firstPress = ev.nativeKeyEvent.repeatCount == 0
+                            catchupScrubKey(ev.nativeKeyEvent.keyCode, hudEngaged)?.let { direction ->
+                                if (playingCatchupProgram != null) {
+                                    if (direction == 0) {
+                                        if (!catchupScrubber.commitNow()) return@let
+                                    } else {
+                                        catchupScrubber.nudgeProgramme(playingCatchupProgram, direction, playerPositionMs, !firstPress)
+                                    }
+                                    hudPokeSignal++
+                                    return@onPreviewKeyEvent true
+                                }
+                            }
                             if (firstPress && playingCatchupProgram != null) {
                                 when (ev.nativeKeyEvent.keyCode) {
                                     AndroidKeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
@@ -5324,15 +5383,13 @@ fun LiveTvScreen(
                                         hudPokeSignal++
                                         return@onPreviewKeyEvent true
                                     }
-                                    AndroidKeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                        seekCatchupBy(-CatchupSeekStepMs)
-                                        return@onPreviewKeyEvent true
-                                    }
-                                    AndroidKeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                        seekCatchupBy(CatchupSeekStepMs)
-                                        return@onPreviewKeyEvent true
-                                    }
                                 }
+                            }
+                            if (firstPress && playingCatchupProgram == null && liveTimeshift.isActive &&
+                                handleTimeshiftKey(ev.nativeKeyEvent.keyCode, exoPlayer, liveTimeshift)) {
+                                playerPlayWhenReady = exoPlayer.playWhenReady
+                                hudPokeSignal++
+                                return@onPreviewKeyEvent true
                             }
                             if (firstPress) {
                                 digitForTvKeyCode(ev.nativeKeyEvent.keyCode)?.let { digit ->
@@ -5538,8 +5595,9 @@ fun LiveTvScreen(
                                     aiAvailable = liveAiSubsSettings.enabled, aiSelected = false,
                                 ).size > 1
                             },
+                        // Always there once the stream has audio: the list also holds night audio.
                         onAudioClick = { audioPickerOpen = true }
-                            .takeIf { liveAudioOptions(liveTracks).size > 1 },
+                            .takeIf { liveAudioOptions(liveTracks).isNotEmpty() },
                         onOpenVariants = playingChannel?.takeIf { playingCatchupProgram == null }?.let { channel ->
                             {
                                 sourcesLoading = true
@@ -5563,12 +5621,30 @@ fun LiveTvScreen(
                                 hudPokeSignal++
                             }
                         },
-                        onRewindClick = {
+                        onRewindClick = rewind@{
+                            if (catchupScrubber.nudgeProgramme(playingCatchupProgram, -1, playerPositionMs)) {
+                                hudPokeSignal++
+                                return@rewind
+                            }
+                            if (playingCatchupProgram == null && liveTimeshift.isActive) {
+                                liveTimeshift.seekBy(-LiveTimeshift.SEEK_STEP_MS)
+                                hudPokeSignal++
+                                return@rewind
+                            }
                             val currentElapsed = programmePlaybackPosition(playingCatchupProgram != null,
                                 playerPositionMs, currentNowNext?.now, System.currentTimeMillis())
                             seekToPosition((currentElapsed - 10_000L).coerceAtLeast(0L))
                         },
-                        onFastForwardClick = {
+                        onFastForwardClick = forward@{
+                            if (catchupScrubber.nudgeProgramme(playingCatchupProgram, 1, playerPositionMs)) {
+                                hudPokeSignal++
+                                return@forward
+                            }
+                            if (playingCatchupProgram == null && liveTimeshift.isActive) {
+                                liveTimeshift.seekBy(LiveTimeshift.SEEK_STEP_MS)
+                                hudPokeSignal++
+                                return@forward
+                            }
                             val currentElapsed = programmePlaybackPosition(playingCatchupProgram != null,
                                 playerPositionMs, currentNowNext?.now, System.currentTimeMillis())
                             seekToPosition(currentElapsed + 10_000L)
@@ -5628,10 +5704,18 @@ fun LiveTvScreen(
                                 hudPokeSignal++
                             }
                         },
-                        onGoLiveClick = { returnCatchupToLive() },
+                        onGoLiveClick = {
+                            if (playingCatchupProgram != null) returnCatchupToLive() else liveTimeshift.goLive()
+                            hudPokeSignal++
+                        },
                         onSeekToPosition = { targetMs ->
                             seekToPosition(targetMs)
                         },
+                        onScrub = if (playingCatchupProgram != null) { direction, repeat ->
+                            if (catchupScrubber.nudgeProgramme(playingCatchupProgram, direction, playerPositionMs, repeat)) hudPokeSignal++
+                        } else null,
+                        onScrubCommit = catchupScrubber::commitNow,
+                        scrubPreviewMs = catchupScrubber.targetMs,
                         onOpenQuickZap = {
                             quickZapOpen = true
                             isHudVisible = false
@@ -5642,6 +5726,7 @@ fun LiveTvScreen(
                         },
                         hideSignal = hudHideSignal,
                         refocusSignal = hudRefocusSignal,
+                        timeshift = liveTimeshift.takeIf { playingCatchupProgram == null },
                         // On a remote the controls wait for OK; on a touch device
                         // a tap is the only way to reach them, so they stay part
                         // of what a tap brings up, exactly as before.
@@ -5720,7 +5805,8 @@ fun LiveTvScreen(
                     },
                     onRightClick = { channel ->
                         openFullscreenGuide(channel, fromQuickZap = true)
-                    }
+                    },
+                    onHighlightChanged = { channel -> epgPrefetchAnchorId = channel.id },
                 )
             }
         }
@@ -5803,6 +5889,7 @@ fun LiveTvScreen(
 
         // Own composable lambda: keeps LiveTvScreen() under the JVM 64 KB method limit.
         LiveTvRenderBoundary(liveGroupNames) {
+            LiveNightAudioEffect(exoPlayer, liveNightAudio)
             if (!searchOpen && isFullScreen && subtitlePickerOpen) {
                 LiveTrackPickerOverlay(
                     title = stringResource(R.string.live_subtitles),
@@ -5843,12 +5930,17 @@ fun LiveTvScreen(
                     title = stringResource(R.string.live_audio),
                     icon = Icons.Filled.Audiotrack,
                     channelName = playingChannel?.name.orEmpty(),
-                    options = liveAudioOptions(liveTracks),
+                    options = withNightAudioOption(liveAudioOptions(liveTracks), stringResource(R.string.live_night_audio), liveNightAudio),
                     onDismiss = {
                         audioPickerOpen = false
                         returnToHudControls()
                     },
-                    onPick = { key ->
+                    onPick = pick@{ key ->
+                        if (key == LIVE_AUDIO_NIGHT) {
+                            liveNightAudio = !liveNightAudio
+                            LivePlayerPrefs.saveNightAudio(context, liveNightAudio)
+                            return@pick
+                        }
                         playingChannelId?.let { liveAudioChoices[it] = key }
                         LivePlayerPrefs.saveAudioChoices(context, liveAudioChoices.toMap())
                         applyLiveAudioChoice(exoPlayer, key)
@@ -5986,7 +6078,7 @@ fun LiveTvScreen(
                 else sportsDisplayEvents.filter { it.isOnAir(guideClockMillis) }.mapNotNull { event ->
                     val channels = (event.availableChannels(guideClockMillis) + event.possibleChannels)
                         .distinctBy { it.id }.withRememberedFirst(sportsChannelMemory, event.channelMemoryKeys())
-                    multiviewTileFor(event, channels)
+                    sportsMultiviewTile(event, channels, guideClockMillis)
                 }
             }
             MultiviewOverlay(
@@ -6006,10 +6098,14 @@ fun LiveTvScreen(
                 onFullscreen = { tile ->
                     multiviewOpen = false
                     multiviewReturnPending = true
-                    playLiveFullscreen(tile.channel.enrich(0))
+                    val fullscreen = tile.channel.enrich(0)
+                    // An add-on stream is in no playlist, so the player keeps it as the playing channel.
+                    if (tile.channel.id.startsWith("sports-addon:")) retainedPlayingChannel = fullscreen
+                    playLiveFullscreen(fullscreen)
                 },
                 onClose = { multiviewOpen = false },
                 channelCatalog = multiviewCatalog,
+                resolveAddon = viewModel.sportsAddons::resolve,
             )
         }
         if (recordingsOpen) RecordingsDialog(onDismiss = { recordingsOpen = false })
@@ -6053,6 +6149,7 @@ fun LiveTvScreen(
                 val isNow = program.isLive(guideClockMillis)
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { programActionDialog = null },
+                    modifier = com.arflix.tv.ui.theme.motionEnterModifier(),
                     title = {
                         androidx.tv.material3.Text(
                             text = program.title,
@@ -6182,6 +6279,7 @@ fun LiveTvScreen(
                 if (showMissingProfilePinDialog) {
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = { showMissingProfilePinDialog = false },
+                    modifier = com.arflix.tv.ui.theme.motionEnterModifier(),
                     title = {
                         androidx.tv.material3.Text(
                             text = stringResource(R.string.live_group_pin_required_title),
@@ -6222,6 +6320,25 @@ fun LiveTvScreen(
                 }
         }
         }
+        LiveLongBackRegistration(
+            gesture = longBack,
+            armed = !isTouchDevice && playingChannel != null && !searchOpen && channelMenu == null &&
+                    variantPickerChannel == null && !fullscreenGuideOpen && !quickZapOpen &&
+                    !multiviewOpen && liveAccountBusy == null && guideFixChannel == null &&
+                    sourcesChannel == null && !subtitlePickerOpen &&
+                    currentMode != LiveTvStartup.LiveTvMode.GroupHome &&
+                    (isFullScreen || !sportsSelected),
+            onLongPress = {
+                if (isFullScreen) {
+                    // Straight to the mini-player, also when Home launched the channel.
+                    returnToCallerOnFullscreenExit = false
+                    hudEngaged = false
+                    exitFullScreenPlayback()
+                } else {
+                    openFullScreenPlayer()
+                }
+            },
+        )
     }
 }
 
@@ -6639,6 +6756,7 @@ private fun buildLiveExoPlayer(
     .build().apply {
         playWhenReady = true
         videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+        com.arflix.tv.util.PlaybackReviewCredit.attach(this, context)
     }
 
 /** Timing marks (logcat LiveTvPerf): opening Live TV until the guide is drawn, and each zap. */
